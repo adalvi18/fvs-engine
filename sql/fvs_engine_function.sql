@@ -154,12 +154,12 @@ END;
 $$;
 
 -- p_scan = fvs_scan_rel_oids(); p_start = sum of their counters at cursor
--- open; p_tag NULL = unfiltered.
+-- open; p_filter = tags a row must ALL contain (NULL = unfiltered).
 CREATE OR REPLACE FUNCTION fvs_guard_filter(p_scan   OID[],
                                             p_start  BIGINT,
                                             p_budget INT,
                                             p_tags   INT[],
-                                            p_tag    INT)
+                                            p_filter INT[])
 RETURNS BOOLEAN
 LANGUAGE sql
 VOLATILE
@@ -171,7 +171,7 @@ AS $$
            + pg_stat_get_xact_blocks_fetched(p_scan[4])
            - p_start > p_budget
         THEN fvs_budget_exceeded(p_budget)
-        ELSE (p_tag IS NULL OR p_tags @> ARRAY[p_tag])
+        ELSE (p_filter IS NULL OR p_tags @> p_filter)
     END
 $$;
 
@@ -195,10 +195,13 @@ DROP FUNCTION IF EXISTS fvs_cursor_plan(vector);
 DROP FUNCTION IF EXISTS fvs_cursor_sql();
 DROP FUNCTION IF EXISTS fvs_cursor_sql(BOOLEAN);
 DROP FUNCTION IF EXISTS fvs_search(vector, INT, INT, INT, INT);
+DROP FUNCTION IF EXISTS fvs_search(vector, INT, INT, INT, INT, BOOLEAN);   -- single-tag filter
+DROP FUNCTION IF EXISTS fvs_guard_filter(OID[], BIGINT, INT, INT[], INT);
 
 -- ── Helper: the exact SQL the HNSW cursor runs ───────────────────────────────
 -- Parameters of the returned SQL:
---   $1 = query vector, $2 = filter tag (INT, NULL = unfiltered),
+--   $1 = query vector, $2 = filter tags (INT[]: a row must contain ALL of
+--        them; NULL = unfiltered),
 --   $3 = fvs_scan_rel_oids(), $4 = their page counters at start, $5 = budget
 --        ($3–$5 only used when p_guarded; the guarded WHERE also applies
 --        the tag filter, see fvs_guard_filter()).
@@ -222,9 +225,9 @@ AS $$
         FROM pathvqa pv
         WHERE TRUE $q$
     || CASE WHEN p_guarded
-            THEN ' AND fvs_guard_filter($3, $4, $5, pv.fvs_tags, $2::INT) '
+            THEN ' AND fvs_guard_filter($3, $4, $5, pv.fvs_tags, $2::INT[]) '
             WHEN p_filtered
-            THEN ' AND pv.fvs_tags @> ARRAY[$2::INT] '
+            THEN ' AND pv.fvs_tags @> $2::INT[] '
             ELSE '' END
     || ' ORDER BY pv.embedding <=> $1 ';
 $$;
@@ -239,8 +242,9 @@ $$;
 -- budget test first, the fvs_tags test in its ELSE branch.
 -- Runs inside the caller's transaction; SET LOCAL lasts until it ends.
 DROP FUNCTION IF EXISTS fvs_cursor_plan(vector, INT);
+DROP FUNCTION IF EXISTS fvs_cursor_plan(vector, INT, BOOLEAN);
 CREATE OR REPLACE FUNCTION fvs_cursor_plan(p_query_vec  vector,
-                                           p_filter_tag INT     DEFAULT NULL,
+                                           p_filter     INT[]   DEFAULT NULL,
                                            p_guarded    BOOLEAN DEFAULT FALSE)
 RETURNS SETOF TEXT
 LANGUAGE plpgsql
@@ -251,8 +255,8 @@ BEGIN
     SET LOCAL enable_seqscan    = OFF;
     SET LOCAL enable_indexscan  = ON;
     SET LOCAL enable_bitmapscan = OFF;
-    FOR v_line IN EXECUTE 'EXPLAIN ' || fvs_cursor_sql(p_filter_tag IS NOT NULL, p_guarded)
-        USING p_query_vec, p_filter_tag, fvs_scan_rel_oids(), 0::BIGINT, 2147483647
+    FOR v_line IN EXECUTE 'EXPLAIN ' || fvs_cursor_sql(p_filter IS NOT NULL, p_guarded)
+        USING p_query_vec, p_filter, fvs_scan_rel_oids(), 0::BIGINT, 2147483647
     LOOP
         RETURN NEXT v_line;
     END LOOP;
@@ -273,8 +277,8 @@ $$;
 --                            < p_k, otherwise the only checkpoint happens after
 --                            all K rows are already in hand and the bailout can
 --                            never fire. Values >= p_k are clamped (see below).
---   p_filter_tag  INT      — optional workload filter: only rows with
---                            fvs_tags @> ARRAY[p_filter_tag] qualify (NULL =
+--   p_filter      INT[]    — optional workload filter: only rows with
+--                            fvs_tags @> p_filter (ALL listed tags) qualify (NULL =
 --                            unfiltered). See phase1_oracle/generate_workload.py.
 --   p_scan_guard  BOOLEAN  — TRUE (default): also enforce the budget INSIDE
 --                            the index scan via fvs_guard_filter(). FALSE: only
@@ -340,7 +344,7 @@ CREATE OR REPLACE FUNCTION fvs_search(
     p_k           INT     DEFAULT 10,
     p_io_budget   INT     DEFAULT 300,
     p_batch_size  INT     DEFAULT 50,
-    p_filter_tag  INT     DEFAULT NULL,
+    p_filter      INT[]   DEFAULT NULL,
     p_scan_guard  BOOLEAN DEFAULT TRUE
 )
 RETURNS TABLE (
@@ -422,8 +426,8 @@ BEGIN
 
         -- ── HNSW PHASE (sub-transaction so the in-scan guard can abort it) ───────
         BEGIN
-            OPEN v_cursor FOR EXECUTE fvs_cursor_sql(p_filter_tag IS NOT NULL, COALESCE(p_scan_guard, FALSE))
-                USING p_query_vec, p_filter_tag, v_scan_oids, fvs_pages_for(v_scan_oids), p_io_budget;
+            OPEN v_cursor FOR EXECUTE fvs_cursor_sql(p_filter IS NOT NULL, COALESCE(p_scan_guard, FALSE))
+                USING p_query_vec, p_filter, v_scan_oids, fvs_pages_for(v_scan_oids), p_io_budget;
 
             -- ── OUTER LOOP: repeats per batch ────────────────────────────────────
             WHILE v_fetched_total < p_k
@@ -518,10 +522,10 @@ BEGIN
             FROM pathvqa pv
             WHERE pv.id <> ALL ($2)
         $q$
-        -- Tag inlined as a literal (it is an INT, so no injection risk) so the
-        -- planner can cost the GIN pre-filter against the seqscan.
-        || CASE WHEN p_filter_tag IS NULL THEN ''
-                ELSE format(' AND pv.fvs_tags @> ARRAY[%s]::INT[] ', p_filter_tag) END
+        -- Tags inlined as a quoted literal (%L) so the planner can cost the
+        -- GIN pre-filter against the seqscan from real statistics.
+        || CASE WHEN p_filter IS NULL THEN ''
+                ELSE format(' AND pv.fvs_tags @> %L::INT[] ', p_filter) END
         || ' ORDER BY pv.embedding <=> $1 LIMIT $3 ';
 
         -- Label rows with the plan that actually ran, read from the page
@@ -557,7 +561,7 @@ $$;
 
 -- ── GRANT EXECUTE ─────────────────────────────────────────────────────────────
 -- Uncomment and replace 'your_app_user' before production deployment:
--- GRANT EXECUTE ON FUNCTION fvs_search(vector, INT, INT, INT, INT, BOOLEAN) TO your_app_user;
+-- GRANT EXECUTE ON FUNCTION fvs_search(vector, INT, INT, INT, INT[], BOOLEAN) TO your_app_user;
 
 \echo '✓ fvs_search() deployed — cursor loop + between-batch & in-scan kill switches + fallback.'
 \echo '✓ fvs_guard_filter() / fvs_pages_for() / fvs_scan_rel_oids() deployed (in-scan budget guard).'

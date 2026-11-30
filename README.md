@@ -146,15 +146,25 @@ vs ≈ 0.95 clustered), useful only as a stress test.
 ### Phase 1A' — Filtered Workload (label interference)
 
 ```bash
-python phase1_oracle/generate_workload.py   # 50 queries × {1,10,50}% × {positive,none,negative}
+python phase1_oracle/generate_workload.py   # 600 entries, ~20 s
 ```
 
-Tags rows so each workload entry is a filtered query
-(`WHERE fvs_tags @> ARRAY[tag]`), with matching rows sampled by distance rank to
-the query (method of Lu et al., SIGMOD'26 §4.2). Negative correlation = the
-query's neighbourhood contains no matches, the case where HNSW thrashes.
-Exports `data/workload.csv` + `data/workload_vectors.npy` for the probe.
-Phases 1B–3 automatically run this workload when it exists.
+Each workload entry is a filtered query: `WHERE fvs_tags @> filter_tags`.
+Matching rows are sampled by distance rank to the query (method of Lu et al.,
+SIGMOD'26 §4.2). Negative correlation means the query's neighbourhood contains
+no matches, the case where HNSW thrashes. There are two kinds of entry:
+
+| Kind | Entries | Filter | What the planner sees |
+|---|---|---|---|
+| `single` | 450 = 50 queries × {1, 10, 50}% × 3 correlations | one tag | Accurate selectivity, so it picks a sensible plan |
+| `conjunction` | 150 = 50 queries × 1% × 3 correlations | two tags, each on 30% of rows, overlapping only on the 1% match set | Assumes independence: estimates 30% × 30% = 9%, so it picks HNSW and thrashes on negative |
+
+The conjunction entries are the **hard-to-estimate workload**. They model
+multi-attribute filters with correlated attributes, where PostgreSQL's
+independence assumption breaks. Exports `data/workload.csv` (with `kind`
+and `filter_tags`) and `data/workload_vectors.npy` for the probe. Phases
+1B–4 run this workload automatically when it exists. Pass `--no-conjunction`
+to generate the single-tag entries only.
 
 ### Phase 1B — Oracle Baseline
 

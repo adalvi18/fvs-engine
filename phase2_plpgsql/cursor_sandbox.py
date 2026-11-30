@@ -95,7 +95,7 @@ def run_cursor_sandbox(num_queries: int, k: int, budget_pages: int, batch_size: 
         "query_id", "k", "budget_pages", "batch_size",
         "total_latency_ms", "hnsw_rows", "seqscan_rows", "fallback_plan",
         "bailed_out", "max_pages_at_fetch",
-        "reroute_reason", "scan_guard", "tag", "selectivity", "correlation",
+        "reroute_reason", "scan_guard", "tag", "kind", "selectivity", "correlation",
     ]
 
     out_path = Path(__file__).parent.parent / "results" / "phase2_cursor_sandbox.csv"
@@ -124,10 +124,10 @@ def run_cursor_sandbox(num_queries: int, k: int, budget_pages: int, batch_size: 
                             %s,   -- k
                             %s,   -- io_budget
                             %s,   -- batch_size
-                            %s,   -- filter tag (NULL = unfiltered)
+                            %s,   -- filter tags (NULL = unfiltered)
                             %s    -- in-scan budget guard
                         )
-                    """, (vec_lit, k, budget_pages, batch_size, tag, scan_guard))
+                    """, (vec_lit, k, budget_pages, batch_size, entry.get("filter_tags"), scan_guard))
                     rows = cur.fetchall()
                     conn.rollback()
                 except Exception as e:
@@ -158,6 +158,7 @@ def run_cursor_sandbox(num_queries: int, k: int, budget_pages: int, batch_size: 
                     "reroute_reason":   reason,
                     "scan_guard":       scan_guard,
                     "tag":              tag,
+                    "kind":             entry.get("kind"),
                     "selectivity":      entry["selectivity"],
                     "correlation":      entry["correlation"],
                 }

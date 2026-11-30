@@ -21,7 +21,7 @@ Approaches
 
 Outputs
   results/phase4_summary.csv           per approach: totals, latency, recall, vs planner
-  results/phase4_by_cell.csv           per approach x (selectivity, correlation)
+  results/phase4_by_cell.csv           per approach x (kind, selectivity, correlation)
   results/plots/fig1_pages_by_cell.png
   results/plots/fig2_totals_vs_planner.png
   results/plots/fig3_guard_ablation.png
@@ -111,7 +111,8 @@ def save_fig(fig, name: str):
 
 LATENCY_SOURCE = ""
 
-COLS = ["tag", "approach", "selectivity", "correlation", "latency_ms", "pages_read", "recall_at_k"]
+CELL = ["kind", "selectivity", "correlation"]
+COLS = ["tag", "approach"] + CELL + ["latency_ms", "pages_read", "recall_at_k"]
 
 
 def load_all() -> pd.DataFrame:
@@ -176,9 +177,18 @@ def load_all() -> pd.DataFrame:
     return df[df["tag"].isin(keep)].copy()
 
 
+def cell_label(c, sep="\n") -> str:
+    kind, sel, corr = c
+    head = "2-tag " if kind == "conjunction" else ""
+    return f"{head}{sel*100:g}%{sep}{corr}"
+
+
 def cell_order(df):
-    sels = sorted(df["selectivity"].unique())
+    kinds = [k for k in ["single", "conjunction"] if k in set(df["kind"])]
     corrs = [c for c in ["negative", "none", "positive"] if c in set(df["correlation"])]
+    return [(k, s, c) for k in kinds
+            for s in sorted(df.loc[df["kind"] == k, "selectivity"].unique())
+            for c in corrs]
     return [(s, c) for s in sels for c in corrs]
 
 
@@ -202,7 +212,7 @@ def summarize(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     s = s.sort_values("total_pages")
     s.index = [label(k) for k in s.index]
 
-    c = (df.groupby(["approach", "selectivity", "correlation"])
+    c = (df.groupby(["approach"] + CELL)
            .agg(mean_pages=("pages_read", "mean"), mean_latency_ms=("latency_ms", "mean"),
                 recall=("recall_at_k", "mean"))
            .reset_index())
@@ -230,8 +240,9 @@ def print_tables(summary, by_cell, df):
 
     keys = [k for k, _ in MAIN if k in set(df["approach"])]
     piv = (by_cell[by_cell["approach"].isin(keys)]
-           .pivot_table(index=["selectivity", "correlation"], columns="approach", values="mean_pages")
+           .pivot_table(index=CELL, columns="approach", values="mean_pages")
            [keys].reindex(cell_order(df)))
+    piv.index = [cell_label(c, " ") for c in piv.index]
     piv.columns = [label(k) for k in piv.columns]
     print(f"\n  Mean pages read per query, by cell")
     print(fmt(piv.round(0)))
@@ -248,9 +259,9 @@ def fig_pages_by_cell(df, by_cell):
     """Mean pages per query, each cell, main approaches. Log scale: values span 600-80K."""
     keys = [k for k, _ in MAIN if k in set(df["approach"])]
     cells = cell_order(df)
-    piv = by_cell.pivot_table(index=["selectivity", "correlation"], columns="approach",
+    piv = by_cell.pivot_table(index=CELL, columns="approach",
                               values="mean_pages").reindex(cells)
-    fig, ax = plt.subplots(figsize=(10, 4))
+    fig, ax = plt.subplots(figsize=(max(10, 1.05 * len(cells)), 4))
     n = len(keys)
     width = 0.8 / n
     x = np.arange(len(cells))
@@ -261,7 +272,12 @@ def fig_pages_by_cell(df, by_cell):
     ax.set_ylim(top=piv[keys].max().max() * 1.6)
     ax.set_ylabel("Mean 8KB pages read per query (log)")
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{int(s*100)}%\n{c}" for s, c in cells])
+    ax.set_xticklabels([cell_label(c) for c in cells])
+    n_single = sum(1 for c in cells if c[0] == "single")
+    if 0 < n_single < len(cells):
+        ax.axvline(n_single - 0.5, color=TEXT, linewidth=0.8, linestyle=":")
+        ax.text(n_single - 0.45, ax.get_ylim()[1], " two-tag filters (planner misestimates)",
+                fontsize=8, color=TEXT, va="top")
     ax.set_xlabel("Filter selectivity / correlation with the query")
     ax.grid(axis="x", visible=False)
     ax.set_title("Pages read per query, by workload cell")
@@ -309,16 +325,16 @@ def fig_guard_ablation(df, by_cell):
     if not pairs:
         print("  ⚠  No guard on/off pairs; skipping fig3")
         return
-    cells = [c for c in cell_order(df) if c[1] == "negative"]
-    piv = by_cell.pivot_table(index=["selectivity", "correlation"], columns="approach",
+    cells = [c for c in cell_order(df) if c[2] == "negative"]
+    piv = by_cell.pivot_table(index=CELL, columns="approach",
                               values="mean_pages").reindex(cells)
-    fig, axes = plt.subplots(1, len(pairs), figsize=(4.5 * len(pairs), 3.4), sharey=True, squeeze=False)
+    fig, axes = plt.subplots(1, len(pairs), figsize=(5.5 * len(pairs), 3.6), sharey=True, squeeze=False)
     x = np.arange(len(cells))
     for ax, (on, off) in zip(axes[0], pairs):
         ax.bar(x - 0.2, piv[off].values, 0.38, color=NEUTRAL, label="Between-batch check only", linewidth=0)
         ax.bar(x + 0.2, piv[on].values, 0.38, color=COLOR.get(on, SLOTS[6]), label="+ in-scan guard", linewidth=0)
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{int(s*100)}% negative" for s, _ in cells])
+        ax.set_xticklabels([cell_label(c) for c in cells], fontsize=8)
         ax.set_title(label(on).replace(" (bound)", " (bound)"))
         ax.grid(axis="x", visible=False)
         ax.legend(fontsize=8, loc="upper left")

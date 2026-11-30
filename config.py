@@ -63,6 +63,14 @@ WORKLOAD_SELECTIVITIES     = [0.01, 0.1, 0.5]
 WORKLOAD_CORRELATIONS      = ["positive", "none", "negative"]
 WORKLOAD_SEED              = 42
 
+# Hard-to-estimate entries ("conjunction"): filter = two broad tags whose
+# overlap is the matching set. Each tag matches WORKLOAD_CONJ_TAG_FREQ of the
+# rows, so the planner (independence assumption) estimates FREQ^2 = 9% while
+# only WORKLOAD_CONJ_SELECTIVITY = 1% match.
+WORKLOAD_CONJ_SELECTIVITY  = 0.01
+WORKLOAD_CONJ_TAG_FREQ     = 0.30
+WORKLOAD_CONJ_TAG_BASE     = 1_000_000     # broad-tag ids start here (no clash with entry tags)
+
 # ─────────────────────────────────────────────
 #  PHASE 1 — ORACLE BASELINE
 # ─────────────────────────────────────────────

@@ -90,6 +90,17 @@ CREATE TABLE IF NOT EXISTS fvs_workload (
     created_at   TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Entry kinds:
+--   'single'      — filter_tags = {tag}: one tag, the planner estimates its
+--                   selectivity well from the GIN statistics.
+--   'conjunction' — filter_tags = {a, b}: two broad tags (~30% of rows each)
+--                   whose overlap is exactly the matching set (1%). The
+--                   planner assumes independence (30% x 30% = 9%) and so
+--                   misjudges the filter: the hard-to-estimate workload.
+-- A row matches an entry iff  fvs_tags @> filter_tags.
+ALTER TABLE fvs_workload ADD COLUMN IF NOT EXISTS kind        TEXT  NOT NULL DEFAULT 'single';
+ALTER TABLE fvs_workload ADD COLUMN IF NOT EXISTS filter_tags INT[];
+
 -- ── 6. pg_buffercache view shortcut ──────────────────────────────────────────
 -- Convenience view: pages belonging to the pathvqa table in the buffer pool
 CREATE OR REPLACE VIEW pathvqa_buffer_snapshot AS

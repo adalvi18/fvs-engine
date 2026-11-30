@@ -258,7 +258,7 @@ class TestBudgetEstimator:
 
         est = BudgetEstimator()
         est.model = Spy()
-        assert est.predict_budget(unit_vec, {"filter_tag": 1, "k": 10}) == 1234
+        assert est.predict_budget(unit_vec, {"tag": 1, "filter_tags": [1], "k": 10}) == 1234
         assert seen["shape"] == GBDTBudgetBridge().extract_features(unit_vec).shape
 
     def test_gbdt_bridge_feature_extraction_shape(self, unit_vec):
@@ -524,9 +524,23 @@ def workload_entry(db_conn):
     from utils.workload import workload_available, load_workload
     if not workload_available(db_conn):
         pytest.skip("no filtered workload (run generate_workload.py)")
-    entries = [e for e in load_workload(db_conn)
-               if e["selectivity"] == min(x["selectivity"] for x in load_workload(db_conn))
+    all_e = [e for e in load_workload(db_conn) if e["kind"] == "single"]
+    entries = [e for e in all_e
+               if e["selectivity"] == min(x["selectivity"] for x in all_e)
                and e["correlation"] == "negative"]
+    return entries[0]
+
+
+@pytest.fixture
+def conj_entry(db_conn):
+    """A hard-to-estimate (two-tag conjunction) entry, negative correlation."""
+    from utils.workload import workload_available, load_workload
+    if not workload_available(db_conn):
+        pytest.skip("no filtered workload (run generate_workload.py)")
+    entries = [e for e in load_workload(db_conn)
+               if e["kind"] == "conjunction" and e["correlation"] == "negative"]
+    if not entries:
+        pytest.skip("no conjunction entries (generate_workload.py without --no-conjunction)")
     return entries[0]
 
 
@@ -537,21 +551,21 @@ class TestFilteredSearch:
         with db_conn.cursor() as cur:
             apply_hnsw_settings(cur)
             cur.execute("SELECT * FROM fvs_cursor_plan(%s::vector, %s)",
-                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["tag"]))
+                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["filter_tags"]))
             plan = "\n".join(r[0] for r in cur.fetchall())
         db_conn.rollback()
         assert f"Index Scan using {config.INDEX_NAME}" in plan, plan
 
     def test_filtered_results_satisfy_filter_and_are_unique(self, db_conn, workload_entry):
         from utils.workload import vec_to_pg_literal, apply_hnsw_settings
-        tag = workload_entry["tag"]
+        tag = workload_entry["filter_tags"]
         with db_conn.cursor() as cur:
             apply_hnsw_settings(cur)
             cur.execute("SELECT id, source FROM fvs_search(%s::vector, 10, 1, 2, %s)",
                         (vec_to_pg_literal(workload_entry["vec"]), tag))
             rows = cur.fetchall()
             ids = [r[0] for r in rows]
-            cur.execute("SELECT count(*) FROM pathvqa WHERE id = ANY(%s) AND fvs_tags @> ARRAY[%s]",
+            cur.execute("SELECT count(*) FROM pathvqa WHERE id = ANY(%s) AND fvs_tags @> %s::INT[]",
                         (ids, tag))
             matching = cur.fetchone()[0]
         db_conn.rollback()
@@ -566,7 +580,7 @@ class TestFilteredSearch:
         with db_conn.cursor() as cur:
             cur.execute("SET LOCAL hnsw.iterative_scan = off")
             cur.execute("SELECT source FROM fvs_search(%s::vector, 10, 1000000, 2, %s)",
-                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["tag"]))
+                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["filter_tags"]))
             sources = [r[0] for r in cur.fetchall()]
         db_conn.rollback()
         assert len(sources) == 10
@@ -588,7 +602,7 @@ class TestInScanGuard:
             apply_hnsw_settings(cur)
             cur.execute("""SELECT id, source, pages_at_fetch, reroute
                            FROM fvs_search(%s::vector, 10, %s, 2, %s, %s)""",
-                        (vec_to_pg_literal(entry["vec"]), self.BUDGET, entry["tag"], guard))
+                        (vec_to_pg_literal(entry["vec"]), self.BUDGET, entry["filter_tags"], guard))
             rows = cur.fetchall()
         db_conn.rollback()
         return rows, summarize_reroute(rows)
@@ -600,7 +614,7 @@ class TestInScanGuard:
         with db_conn.cursor() as cur:
             apply_hnsw_settings(cur)
             cur.execute("SELECT * FROM fvs_cursor_plan(%s::vector, %s, TRUE)",
-                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["tag"]))
+                        (vec_to_pg_literal(workload_entry["vec"]), workload_entry["filter_tags"]))
             plan = "\n".join(r[0] for r in cur.fetchall())
         db_conn.rollback()
         filt = next(l for l in plan.splitlines() if "Filter:" in l)
@@ -618,8 +632,8 @@ class TestInScanGuard:
         rows, _ = self._run(db_conn, workload_entry, guard=True)
         ids = [r["id"] for r in rows]
         with db_conn.cursor() as cur:
-            cur.execute("SELECT count(*) FROM pathvqa WHERE id = ANY(%s) AND fvs_tags @> ARRAY[%s]",
-                        (ids, workload_entry["tag"]))
+            cur.execute("SELECT count(*) FROM pathvqa WHERE id = ANY(%s) AND fvs_tags @> %s::INT[]",
+                        (ids, workload_entry["filter_tags"]))
             matching = cur.fetchone()[0]
         db_conn.rollback()
         assert len(ids) == 10 and len(set(ids)) == 10 and matching == 10
@@ -640,7 +654,7 @@ class TestSkipHnswRoute:
         and fewer pages than trying HNSW with a tiny budget."""
         from utils.workload import vec_to_pg_literal, apply_hnsw_settings, summarize_reroute
         import psycopg2.extras
-        lit, tag = vec_to_pg_literal(workload_entry["vec"]), workload_entry["tag"]
+        lit, tag = vec_to_pg_literal(workload_entry["vec"]), workload_entry["filter_tags"]
         res = {}
         for budget in (0, 1):
             with db_conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -655,3 +669,56 @@ class TestSkipHnswRoute:
         assert out["hnsw_rows"] == 0
         assert out["reroute_reason"] == "skip_hnsw" and not out["bailed_out"]
         assert max(r["pages_at_fetch"] for r in rows) < max(r["pages_at_fetch"] for r in res[1])
+
+
+@pytest.mark.requires_db
+class TestConjunctionWorkload:
+    """The hard-to-estimate workload must actually fool the planner."""
+
+    def test_filter_tags_shape(self, conj_entry):
+        assert len(conj_entry["filter_tags"]) == 2
+
+    def test_overlap_is_the_match_set(self, db_conn, conj_entry):
+        a, b = conj_entry["filter_tags"]
+        with db_conn.cursor() as cur:
+            cur.execute("""SELECT count(*) FILTER (WHERE fvs_tags @> ARRAY[%s]),
+                                  count(*) FILTER (WHERE fvs_tags @> ARRAY[%s]),
+                                  count(*) FILTER (WHERE fvs_tags @> ARRAY[%s, %s]),
+                                  count(*) FROM pathvqa""", (a, b, a, b))
+            na, nb, nab, n = cur.fetchone()
+        db_conn.rollback()
+        assert nab == conj_entry["n_matching"]
+        assert abs(na / n - config.WORKLOAD_CONJ_TAG_FREQ) < 0.01
+        assert abs(nb / n - config.WORKLOAD_CONJ_TAG_FREQ) < 0.01
+
+    def test_planner_overestimates_and_picks_hnsw(self, db_conn, conj_entry):
+        """Planner estimate must be several times the true match count, and its
+        own plan must be the HNSW index (the trap the engine is meant to fix)."""
+        from utils.workload import vec_to_pg_literal, filter_clause, apply_hnsw_settings
+        with db_conn.cursor() as cur:
+            apply_hnsw_settings(cur)
+            cur.execute(f"""EXPLAIN (FORMAT JSON) SELECT id FROM pathvqa
+                            {filter_clause(conj_entry["filter_tags"])}
+                            ORDER BY embedding <=> %s::vector LIMIT 10""",
+                        (vec_to_pg_literal(conj_entry["vec"]),))
+            plan = cur.fetchone()[0][0]["Plan"]
+        db_conn.rollback()
+        scan = plan["Plans"][0]
+        assert scan.get("Index Name") == config.INDEX_NAME, scan
+        assert scan["Plan Rows"] > 3 * conj_entry["n_matching"], scan["Plan Rows"]
+
+    def test_engine_guard_bails_and_stays_correct(self, db_conn, conj_entry):
+        from utils.workload import vec_to_pg_literal, apply_hnsw_settings, summarize_reroute
+        import psycopg2.extras
+        with db_conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            apply_hnsw_settings(cur)
+            cur.execute("SELECT id, source, reroute FROM fvs_search(%s::vector, 10, 2000, 2, %s)",
+                        (vec_to_pg_literal(conj_entry["vec"]), conj_entry["filter_tags"]))
+            rows = cur.fetchall()
+            ids = [r["id"] for r in rows]
+            cur.execute("SELECT count(*) AS n FROM pathvqa WHERE id = ANY(%s) AND fvs_tags @> %s::INT[]",
+                        (ids, conj_entry["filter_tags"]))
+            matching = cur.fetchone()["n"]
+        db_conn.rollback()
+        assert summarize_reroute(rows)["reroute_reason"] == "budget_in_scan"
+        assert len(ids) == 10 and len(set(ids)) == 10 and matching == 10

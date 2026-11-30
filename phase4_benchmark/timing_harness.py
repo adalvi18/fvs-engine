@@ -122,20 +122,20 @@ def run_harness(num_queries: int, reps: int, k: int, batch: int, seed: int,
     t_start = time.time()
     with open(out, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["tag", "selectivity", "correlation", "approach", "rep", "latency_ms"])
+        w.writerow(["tag", "kind", "selectivity", "correlation", "approach", "rep", "latency_ms"])
         for qi, e in enumerate(entries):
-            lit, tag = vec_to_pg_literal(e["vec"]), e["tag"]
-            ctx = {"filter_tag": tag, "k": k, "conn": conn}
+            lit, tag, ftags = vec_to_pg_literal(e["vec"]), e["tag"], e["filter_tags"]
+            ctx = {"tag": tag, "filter_tags": ftags, "k": k, "conn": conn}
 
             jobs = {}
-            plain_sql = (f"SELECT {config.ID_COLUMN} FROM {config.TABLE_NAME} {filter_clause(tag)} "
+            plain_sql = (f"SELECT {config.ID_COLUMN} FROM {config.TABLE_NAME} {filter_clause(ftags)} "
                          f"ORDER BY {config.VECTOR_COLUMN} <=> %s::vector LIMIT %s")
             for name, mode in PLANNER_MODES.items():
                 jobs[name] = (plain_sql, (lit, k), mode)
             for name, (est, guard) in variants.items():
                 budget = est.predict_budget(e["vec"], ctx)
                 jobs[name] = ("SELECT id FROM fvs_search(%s::vector, %s, %s, %s, %s, %s)",
-                              (lit, k, budget, batch, tag, guard), None)
+                              (lit, k, budget, batch, ftags, guard), None)
 
             names = list(jobs)
             for rep in range(reps + 1):            # rep 0 = warm-up (not recorded)
@@ -144,7 +144,8 @@ def run_harness(num_queries: int, reps: int, k: int, batch: int, seed: int,
                     sql, args, mode = jobs[name]
                     ms = time_one(conn, sql, args, mode)
                     if rep:
-                        w.writerow([tag, e["selectivity"], e["correlation"], name, rep, round(ms, 4)])
+                        w.writerow([tag, e["kind"], e["selectivity"], e["correlation"], name, rep,
+                                    round(ms, 4)])
             if (qi + 1) % 50 == 0 or qi + 1 == len(entries):
                 f.flush()
                 el = time.time() - t_start
@@ -161,7 +162,9 @@ def run_harness(num_queries: int, reps: int, k: int, batch: int, seed: int,
 
 def per_query(runs: pd.DataFrame) -> pd.DataFrame:
     """Median over reps for each (tag, approach), plus best_exact."""
-    pq = (runs.groupby(["tag", "selectivity", "correlation", "approach"])["latency_ms"]
+    keys = ["tag", "kind", "selectivity", "correlation"] if "kind" in runs else \
+           ["tag", "selectivity", "correlation"]
+    pq = (runs.groupby(keys + ["approach"])["latency_ms"]
               .median().reset_index())
     # best_exact = the exact plan that read fewer pages (Phase 1), at its timed latency
     oracle_path = ROOT / config.ORACLE_RESULTS_CSV
@@ -203,7 +206,8 @@ def paired_vs_planner(pq: pd.DataFrame, n_boot: int = 2000, seed: int = 0) -> pd
 def analyse(runs: pd.DataFrame):
     pq = per_query(runs)
     summary = paired_vs_planner(pq)
-    by_cell = (pq.groupby(["approach", "selectivity", "correlation"])["latency_ms"]
+    cell = [c for c in ["kind", "selectivity", "correlation"] if c in pq]
+    by_cell = (pq.groupby(["approach"] + cell)["latency_ms"]
                  .agg(mean_ms="mean", median_ms="median").reset_index())
     summary.round(4).to_csv(RESULTS / "timing_summary.csv")
     by_cell.round(4).to_csv(RESULTS / "timing_by_cell.csv", index=False)

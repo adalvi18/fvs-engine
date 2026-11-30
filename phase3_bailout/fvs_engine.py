@@ -127,7 +127,7 @@ class OracleBudgetEstimator:
 
     def predict_budget(self, query_vec, context=None) -> int:
         from phase3_bailout.budget_bridge import clamp_budget
-        tag = (context or {}).get("filter_tag")
+        tag = (context or {}).get("tag")          # workload entry id
         if tag not in self.fallback:
             raise KeyError(f"tag {tag} not in the Phase 1 oracle CSV; rerun oracle_baseline.py")
         if self.kind == "budget":
@@ -170,7 +170,7 @@ def vec_to_pg_literal(v: np.ndarray) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
 
 
-def check_cursor_uses_hnsw(conn, query_vec: np.ndarray, tag: Optional[int] = None) -> bool:
+def check_cursor_uses_hnsw(conn, query_vec: np.ndarray, filter_tags=None) -> bool:
     """
     EXPLAIN the fvs_search() cursor query (via fvs_cursor_plan) and confirm
     it walks the HNSW index. If it doesn't, every 'hnsw' row is really from a
@@ -179,7 +179,7 @@ def check_cursor_uses_hnsw(conn, query_vec: np.ndarray, tag: Optional[int] = Non
     with conn.cursor() as cur:
         apply_hnsw_settings(cur)
         cur.execute("SELECT * FROM fvs_cursor_plan(%s::vector, %s)",
-                    (vec_to_pg_literal(query_vec), tag))
+                    (vec_to_pg_literal(query_vec), filter_tags))
         plan = "\n".join(r[0] for r in cur.fetchall())
     conn.rollback()
     ok = f"Index Scan using {config.INDEX_NAME}" in plan
@@ -223,7 +223,7 @@ def run_fvs_query(
     budget_pages: int,
     batch_size: int,
     query_id: int,
-    tag: Optional[int] = None,
+    filter_tags=None,
     scan_guard: bool = True,
 ) -> dict:
     """
@@ -246,10 +246,10 @@ def run_fvs_query(
                 %s,   -- k
                 %s,   -- io_budget
                 %s,   -- batch_size
-                %s,   -- filter tag (NULL = unfiltered)
+                %s,   -- filter tags, row must contain all (NULL = unfiltered)
                 %s    -- in-scan budget guard
             )
-        """, (vec_lit, k, budget_pages, batch_size, tag, scan_guard))
+        """, (vec_lit, k, budget_pages, batch_size, filter_tags, scan_guard))
         rows = cur.fetchall()
         latency_ms = (time.perf_counter() - t0) * 1000
         conn.rollback()
@@ -287,10 +287,10 @@ def run_fvs_query(
 #  RECALL COMPUTATION (against planner-free ground truth)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_ground_truth(conn, vec_lit: str, k: int, tag: Optional[int] = None) -> set[int]:
+def get_ground_truth(conn, vec_lit: str, k: int, filter_tags=None) -> set[int]:
     """Exact (filtered) top-K via forced seqscan — HNSW is approximate."""
     with conn.cursor() as cur:
-        ids = exact_topk(cur, vec_lit, k, tag)
+        ids = exact_topk(cur, vec_lit, k, filter_tags)
     conn.rollback()
     return ids
 
@@ -322,7 +322,7 @@ def run_fvs_engine(
               "(run phase1_oracle/generate_workload.py).")
         entries = [{"tag": None, "query_id": i, "vec": v, "selectivity": None,
                     "correlation": None} for i, v in enumerate(load_query_vectors(num_queries))]
-    if entries and not check_cursor_uses_hnsw(conn, entries[0]["vec"], entries[0]["tag"]):
+    if entries and not check_cursor_uses_hnsw(conn, entries[0]["vec"], entries[0].get("filter_tags")):
         print("  ⚠  Continuing, but 'hnsw' rows are NOT index results.\n")
 
     out_path = Path(__file__).parent.parent / "results" / f"phase3_{variant}.csv"
@@ -333,7 +333,7 @@ def run_fvs_engine(
         "hnsw_rows", "seqscan_rows", "bailed_out", "bail_page",
         "recall_at_k", "total_rows",
         "reroute_reason", "fallback_plan", "scan_guard",
-        "tag", "selectivity", "correlation", "variant",
+        "tag", "kind", "selectivity", "correlation", "variant",
     ]
 
     all_results = []
@@ -343,17 +343,17 @@ def run_fvs_engine(
         writer.writeheader()
 
         for entry in entries:
-            vec, tag = entry["vec"], entry["tag"]
+            vec, tag, ftags = entry["vec"], entry["tag"], entry.get("filter_tags")
             q_idx = tag if tag is not None else entry["query_id"]
 
             # ── 1. Get ML budget prediction ───────────────────────────────
-            context = {"filter_tag": tag, "k": k, "conn": conn}
+            context = {"tag": tag, "filter_tags": ftags, "k": k, "conn": conn}
             budget = budget_estimator.predict_budget(vec, context)
             conn.rollback()   # discard anything the probe did in this txn
 
             # ── 2. Run FVS search ─────────────────────────────────────────
             try:
-                result = run_fvs_query(conn, vec, k, budget, batch_size, q_idx, tag, scan_guard)
+                result = run_fvs_query(conn, vec, k, budget, batch_size, q_idx, ftags, scan_guard)
             except Exception as e:
                 print(f"  ⚠  Query {q_idx}: {e}")
                 conn.rollback()
@@ -364,7 +364,7 @@ def run_fvs_engine(
             if compute_recall:
                 try:
                     vec_lit = vec_to_pg_literal(vec)
-                    gt = get_ground_truth(conn, vec_lit, k, tag)
+                    gt = get_ground_truth(conn, vec_lit, k, ftags)
                     retrieved = set(result["result_ids"])
                     recall = len(retrieved & gt) / max(len(gt), 1)
                 except Exception:
@@ -400,6 +400,7 @@ def run_fvs_engine(
                 "fallback_plan": result["fallback_plan"],
                 "scan_guard":    scan_guard,
                 "tag":           tag,
+                "kind":          entry.get("kind"),
                 "selectivity":   entry["selectivity"],
                 "correlation":   entry["correlation"],
                 "variant":       variant,

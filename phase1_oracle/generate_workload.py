@@ -18,10 +18,24 @@ from that ranking:
 
 Selectivity = fraction of rows that match.
 
+Two kinds of entries:
+
+  single       filter = {tag}. The planner estimates its selectivity well
+               (GIN statistics), so it picks a sensible plan by itself.
+  conjunction  filter = {a, b}: two BROAD tags, each on ~30% of rows, whose
+               overlap is exactly the matching set (1%, sampled by
+               correlation as above). The planner assumes the tags are
+               independent and estimates 30% x 30% = 9%, so it treats a 1%
+               filter as a 9% one and picks the HNSW index. With negative
+               correlation that thrashes. This models real multi-attribute
+               filters ("organ = liver AND stain = H&E") whose attributes are
+               correlated: the hard-to-estimate workload.
+
 Outputs
 ───────
   • pathvqa.fvs_tags    — per-row tag arrays (DB)
-  • fvs_workload        — one row per tag: query vector, selectivity, correlation
+  • fvs_workload        — one row per entry: query vector, kind, filter_tags,
+                          selectivity, correlation
   • data/workload.csv, data/workload_vectors.npy — same, for Pranay's probe
 
 Usage
@@ -102,7 +116,7 @@ def sample_matching_rows(rng, order: np.ndarray, dist_sorted: np.ndarray,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def generate(num_queries: int, selectivities: list[float], correlations: list[str],
-             seed: int, noise: float):
+             seed: int, noise: float, conjunction: bool = True):
     rng = np.random.default_rng(seed)
     conn = psycopg2.connect(**config.DB_CONFIG)
     T, V, ID, F = config.TABLE_NAME, config.VECTOR_COLUMN, config.ID_COLUMN, config.FILTER_COLUMN
@@ -140,21 +154,64 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
                 n = int(round(sel * N))
                 idx = sample_matching_rows(rng, order, dist_sorted, n, corr)
                 entries.append((qi, Q[qi], sel, corr, idx))
-    print(f"  ✓ Sampled {len(entries):,} workload entries "
+    print(f"  ✓ Sampled {len(entries):,} single-tag entries "
           f"({num_queries} queries × {len(selectivities)} selectivities × {len(correlations)} correlations)")
+
+    # ── Conjunction entries (hard to estimate) — own RNG stream, so the
+    #    single-tag entries above are identical with or without them ────────
+    conj = []             # (query_id, vec, sel, corr, matching idx, only-a idx, only-b idx)
+    if conjunction:
+        rng2 = np.random.default_rng(seed + 1)
+        n_match = int(round(config.WORKLOAD_CONJ_SELECTIVITY * N))
+        n_broad = int(round(config.WORKLOAD_CONJ_TAG_FREQ * N))
+        if 2 * (n_broad - n_match) > N - n_match:
+            sys.exit("❌  WORKLOAD_CONJ_TAG_FREQ too high: the two broad tags can't be disjoint outside the match set")
+        for qi in range(num_queries):
+            dist = 1.0 - X @ Q[qi]
+            order = np.argsort(dist, kind="stable")
+            for corr in correlations:
+                m = sample_matching_rows(rng2, order, dist[order], n_match, corr)
+                rest = rng2.permutation(np.setdiff1d(np.arange(N), m))
+                only_a = rest[:n_broad - n_match]
+                only_b = rest[n_broad - n_match:2 * (n_broad - n_match)]
+                conj.append((qi, Q[qi], config.WORKLOAD_CONJ_SELECTIVITY, corr, m, only_a, only_b))
+        print(f"  ✓ Sampled {len(conj):,} conjunction entries ({num_queries} queries × "
+              f"{len(correlations)} correlations; 2 tags × {config.WORKLOAD_CONJ_TAG_FREQ:.0%} rows each, "
+              f"overlap {config.WORKLOAD_CONJ_SELECTIVITY:.0%})")
 
     # ── Write fvs_workload, collect per-row tag lists ────────────────────────
     row_tags: list[list[int]] = [[] for _ in range(N)]
+    exported = []         # rows for data/workload.csv
     with conn.cursor() as cur:
+        cur.execute("ALTER TABLE fvs_workload ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'single'")
+        cur.execute("ALTER TABLE fvs_workload ADD COLUMN IF NOT EXISTS filter_tags INT[]")
         cur.execute("TRUNCATE fvs_workload RESTART IDENTITY")
         for qi, vec, sel, corr, idx in entries:
             cur.execute("""
-                INSERT INTO fvs_workload (query_id, query_vec, selectivity, correlation, n_matching)
-                VALUES (%s, %s::vector, %s, %s, %s) RETURNING tag
+                INSERT INTO fvs_workload (query_id, query_vec, selectivity, correlation, n_matching, kind)
+                VALUES (%s, %s::vector, %s, %s, %s, 'single') RETURNING tag
             """, (qi, vec_to_pg_literal(vec), sel, corr, len(idx)))
             tag = cur.fetchone()[0]
+            cur.execute("UPDATE fvs_workload SET filter_tags = ARRAY[tag] WHERE tag = %s", (tag,))
             for i in idx:
                 row_tags[i].append(tag)
+            exported.append([tag, qi, "single", sel, corr, len(idx), str(tag)])
+        for j, (qi, vec, sel, corr, m, only_a, only_b) in enumerate(conj):
+            a = config.WORKLOAD_CONJ_TAG_BASE + 2 * j
+            b = a + 1
+            cur.execute("""
+                INSERT INTO fvs_workload (query_id, query_vec, selectivity, correlation, n_matching,
+                                          kind, filter_tags)
+                VALUES (%s, %s::vector, %s, %s, %s, 'conjunction', %s) RETURNING tag
+            """, (qi, vec_to_pg_literal(vec), sel, corr, len(m), [a, b]))
+            tag = cur.fetchone()[0]
+            for i in m:
+                row_tags[i].extend((a, b))
+            for i in only_a:
+                row_tags[i].append(a)
+            for i in only_b:
+                row_tags[i].append(b)
+            exported.append([tag, qi, "conjunction", sel, corr, len(m), f"{a};{b}"])
     conn.commit()
 
     # ── Rewrite fvs_tags (drop HNSW first; rebuilding beats 50K index inserts)
@@ -176,6 +233,14 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
         print(f"  ✓ Updated fvs_tags on {cur.rowcount:,} rows ({time.time() - t0:.1f}s)")
         cur.execute("DROP TABLE _fvs_row_tags")
 
+        # Rewriting every row leaves the old versions behind; plain VACUUM
+        # marks them reusable but keeps the file size, so seqscan page counts
+        # would grow with every rerun. VACUUM FULL rewrites the table compactly
+        # (HNSW is already dropped, so it only rebuilds the small indexes).
+        t0 = time.time()
+        cur.execute(f"VACUUM FULL {T}")
+        print(f"  ✓ Compacted {T} ({time.time() - t0:.1f}s)")
+
         t0 = time.time()
         cur.execute("SET maintenance_work_mem = '512MB'")
         cur.execute(f"""
@@ -191,9 +256,9 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with open(DATA_DIR / "workload.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["tag", "query_id", "selectivity", "correlation", "n_matching"])
-        for tag, (qi, _, sel, corr, idx) in enumerate(entries, start=1):
-            w.writerow([tag, qi, sel, corr, len(idx)])
+        w.writerow(["tag", "query_id", "kind", "selectivity", "correlation", "n_matching",
+                    "filter_tags"])
+        w.writerows(exported)
     np.save(DATA_DIR / "workload_vectors.npy", Q.astype(np.float32))
     print(f"  ✓ Exported data/workload.csv and data/workload_vectors.npy (row = query_id)")
 
@@ -207,6 +272,8 @@ def main():
     p.add_argument("--seed", type=int, default=config.WORKLOAD_SEED)
     p.add_argument("--noise", type=float, default=0.1,
                    help="Query perturbation (relative norm of added noise)")
+    p.add_argument("--no-conjunction", action="store_true",
+                   help="Skip the hard-to-estimate two-tag (conjunction) entries")
     a = p.parse_args()
 
     print(f"\n{'=' * 60}\n  FVS ENGINE — Filtered Workload Generator\n{'=' * 60}")
@@ -216,6 +283,7 @@ def main():
         correlations=[c.strip() for c in a.correlations.split(",")],
         seed=a.seed,
         noise=a.noise,
+        conjunction=not a.no_conjunction,
     )
     print("\n  ✓ Done. Next: oracle_baseline.py (runs the filtered workload)\n")
 

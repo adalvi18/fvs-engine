@@ -2,7 +2,10 @@
 Shared helpers for the filtered workload (used by Phases 1-4).
 
 A workload entry is one filtered vector query:
-    tag          — filter id; matching rows satisfy  fvs_tags @> ARRAY[tag]
+    tag          — entry id (the key used in every results CSV)
+    kind         — 'single' (one tag) | 'conjunction' (two broad tags whose
+                   overlap is the match set; the planner misestimates it)
+    filter_tags  — list[int]; matching rows satisfy  fvs_tags @> filter_tags
     query_id     — which query vector it uses
     vec          — the query vector (np.ndarray)
     selectivity  — target fraction of rows that match the filter
@@ -42,12 +45,18 @@ def apply_hnsw_settings(cur, local: bool = True):
     cur.execute(f"SET {scope}hnsw.max_scan_tuples = {int(config.HNSW_MAX_SCAN_TUPLES)}")
 
 
-def filter_clause(tag: Optional[int], alias: str = "") -> str:
-    """SQL WHERE fragment for a workload tag ('' when tag is None)."""
-    if tag is None:
+def filter_clause(tags, alias: str = "") -> str:
+    """
+    SQL WHERE fragment for a filter ('' when None). `tags` is an entry's
+    filter_tags list (or a single int). Inlined as a literal so the planner
+    estimates selectivity from real statistics, as it would for an app query.
+    """
+    if tags is None:
         return ""
+    if isinstance(tags, (int, np.integer)):
+        tags = [tags]
     col = f"{alias}.{config.FILTER_COLUMN}" if alias else config.FILTER_COLUMN
-    return f"WHERE {col} @> ARRAY[{int(tag)}]"
+    return f"WHERE {col} @> '{{{','.join(str(int(t)) for t in tags)}}}'::INT[]"
 
 
 def workload_available(conn) -> bool:
@@ -69,7 +78,8 @@ def load_workload(conn, limit: Optional[int] = None, seed: int = config.WORKLOAD
     """
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT tag, query_id, query_vec::text, selectivity, correlation, n_matching
+            SELECT tag, query_id, query_vec::text, selectivity, correlation, n_matching,
+                   COALESCE(kind, 'single'), COALESCE(filter_tags, ARRAY[tag])
             FROM fvs_workload ORDER BY tag
         """)
         rows = cur.fetchall()
@@ -78,16 +88,17 @@ def load_workload(conn, limit: Optional[int] = None, seed: int = config.WORKLOAD
     entries = [{
         "tag": r[0], "query_id": r[1], "vec": parse_pg_vector(r[2]),
         "selectivity": r[3], "correlation": r[4], "n_matching": r[5],
+        "kind": r[6], "filter_tags": list(r[7]),
     } for r in rows]
 
     if limit is None or limit >= len(entries):
         return entries
 
-    # Stratified: round-robin across (selectivity, correlation) cells
+    # Stratified: round-robin across (kind, selectivity, correlation) cells
     rng = np.random.default_rng(seed)
     cells: dict[tuple, list] = {}
     for e in entries:
-        cells.setdefault((e["selectivity"], e["correlation"]), []).append(e)
+        cells.setdefault((e["kind"], e["selectivity"], e["correlation"]), []).append(e)
     for v in cells.values():
         rng.shuffle(v)
     picked, i = [], 0
@@ -100,7 +111,7 @@ def load_workload(conn, limit: Optional[int] = None, seed: int = config.WORKLOAD
     return sorted(picked, key=lambda e: e["tag"])
 
 
-def exact_topk(cur, vec_lit: str, k: int, tag: Optional[int] = None) -> set[int]:
+def exact_topk(cur, vec_lit: str, k: int, tags=None) -> set[int]:
     """
     Exact filtered top-K (forced sequential scan, no approximate index).
     The reference for recall. Runs inside the caller's transaction.
@@ -110,7 +121,7 @@ def exact_topk(cur, vec_lit: str, k: int, tag: Optional[int] = None) -> set[int]
     cur.execute("SET LOCAL enable_bitmapscan = OFF")
     cur.execute(f"""
         SELECT {config.ID_COLUMN} FROM {config.TABLE_NAME}
-        {filter_clause(tag)}
+        {filter_clause(tags)}
         ORDER BY {config.VECTOR_COLUMN} <=> %s::vector
         LIMIT %s
     """, (vec_lit, k))
@@ -122,6 +133,9 @@ def exact_topk(cur, vec_lit: str, k: int, tag: Optional[int] = None) -> set[int]
 # ─────────────────────────────────────────────────────────────────────────────
 
 FALLBACK_SOURCES = ("seqscan", "prefilter")   # fvs_search() source labels ≠ 'hnsw'
+
+
+CELL_KEYS = ["kind", "selectivity", "correlation"]   # one workload cell
 
 
 def summarize_reroute(rows: list[dict]) -> dict:

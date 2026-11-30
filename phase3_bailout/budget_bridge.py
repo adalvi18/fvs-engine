@@ -16,8 +16,11 @@ Integration Contract (DRAFT — agree with Pranay)
 Input:
   query_vec : np.ndarray of shape (512,) — L2-normalized query embedding
   context   : dict, per query —
-                filter_tag  int | None  workload tag (row matches iff
-                                        fvs_tags @> ARRAY[filter_tag])
+                tag          int | None        workload entry id (results key)
+                filter_tags  list[int] | None  row matches iff it has ALL of
+                                               them: fvs_tags @> filter_tags
+                                               (1 tag for 'single' entries,
+                                               2 for 'conjunction' ones)
                 k           int         rows requested
                 conn        psycopg2 connection (for probing; read-only)
 
@@ -81,7 +84,7 @@ class GBDTBudgetBridge:
     def probe_features(self, context: Optional[dict]) -> list[float]:
         """
         Pranay: return your probe features here (selectivity estimate, BFS
-        edge density per hop, ...). context carries filter_tag, k and a DB
+        edge density per hop, ...). context carries tag, filter_tags, k and a DB
         connection. Must return the same number of floats for every query.
         Empty by default so the 9 query-vector features work on their own.
         """

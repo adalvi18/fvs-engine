@@ -230,7 +230,7 @@ def vec_to_pg_literal(v: np.ndarray) -> str:
 #  RECALL COMPUTATION
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_ground_truth(cur, vec_literal: str, k: int, tag: Optional[int] = None) -> set[int]:
+def get_ground_truth(cur, vec_literal: str, k: int, tag=None) -> set[int]:
     """
     Compute the EXACT (filtered) top-K by forcing a sequential scan. Index
     paths must be disabled: HNSW is approximate, so letting the planner use it
@@ -385,7 +385,8 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
                   f" Run phase1_oracle/generate_workload.py to test label interference.{Style.RESET_ALL}")
         print(f"\n  Loading {num_queries} query vectors...")
         entries = [{"tag": None, "query_id": i, "vec": v, "selectivity": None,
-                    "correlation": None, "n_matching": None}
+                    "correlation": None, "n_matching": None, "kind": None,
+                    "filter_tags": None}
                    for i, v in enumerate(load_query_vectors(num_queries))]
 
     # ── Ensure output dir exists ──────────────────────────────────────────────
@@ -397,7 +398,7 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
     fieldnames = [
         "query_id", "mode", "latency_ms", "pages_read", "pages_physical",
         "rows_fetched", "recall_at_k", "plan_type",
-        "tag", "base_query_id", "selectivity", "correlation", "n_matching",
+        "tag", "base_query_id", "selectivity", "correlation", "n_matching", "kind",
     ]
 
     with open(out_path, "w", newline="") as csvfile:
@@ -414,11 +415,13 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
                     "selectivity": entry["selectivity"],
                     "correlation": entry["correlation"],
                     "n_matching": entry["n_matching"],
+                    "kind": entry["kind"],
                 }
+                ftags = entry["filter_tags"]
 
                 # Ground truth (planner-free reference)
                 try:
-                    ground_truth = get_ground_truth(cur, vec_lit, k, tag)
+                    ground_truth = get_ground_truth(cur, vec_lit, k, ftags)
                     conn.rollback()  # Reset session state between ground-truth and trials
                 except Exception as e:
                     tqdm.write(f"  ⚠  Query {q_idx}: ground-truth failed ({e}). Skipping.")
@@ -427,7 +430,7 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
 
                 for mode in config.ORACLE_FORCE_MODES:
                     try:
-                        result = run_single_trial(cur, vec_lit, k, mode, ground_truth, tag)
+                        result = run_single_trial(cur, vec_lit, k, mode, ground_truth, ftags)
                         result["query_id"] = q_idx
                         result.update(meta)
                         writer.writerow(result)
@@ -469,17 +472,18 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
 
     # ── Planner Regret per workload cell (where label interference shows) ────
     if df["selectivity"].notna().any() and {"force_index", "force_seqscan"} <= set(df["mode"]):
-        cell = df.pivot_table(index=["selectivity", "correlation"], columns="mode",
+        cell = df.pivot_table(index=["kind", "selectivity", "correlation"], columns="mode",
                               values=["latency_ms", "pages_read"], aggfunc="mean")
         out = pd.DataFrame({
             "regret_ms":    cell[("latency_ms", "force_index")] - cell[("latency_ms", "force_seqscan")],
             "regret_pages": cell[("pages_read", "force_index")] - cell[("pages_read", "force_seqscan")],
+            "planner_pages": cell[("pages_read", "normal")] if ("pages_read", "normal") in cell.columns else np.nan,
             "index_pages":  cell[("pages_read", "force_index")],
             "seqscan_pages": cell[("pages_read", "force_seqscan")],
         })
         if ("pages_read", "force_prefilter") in cell.columns:
             out["prefilter_pages"] = cell[("pages_read", "force_prefilter")]
-        print(f"\n  {Fore.YELLOW}★ PLANNER REGRET BY SELECTIVITY × CORRELATION{Style.RESET_ALL}")
+        print(f"\n  {Fore.YELLOW}★ PLANNER REGRET BY KIND × SELECTIVITY × CORRELATION{Style.RESET_ALL}")
         print(tabulate(out.round(1), headers="keys", tablefmt="github"))
 
     print(f"\n  ✓ Raw results saved to: {out_path}\n")

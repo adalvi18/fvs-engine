@@ -12,7 +12,7 @@ set -euo pipefail
 # ── Defaults ──────────────────────────────────────────────────────────────────
 SYNTHETIC=false
 ROWS=50000
-QUERIES=200
+QUERIES=600   # full workload: 450 single-tag + 150 conjunction entries
 K=10
 BUDGET_MODEL=""
 
