@@ -1,0 +1,310 @@
+# FVS Execution Engine
+### CS 594 — Aryan's Component | Member 2
+
+> **"Probe & Route" Vector Search Middleware for PathVQA**
+> 
+> A PL/pgSQL cursor engine that prevents PostgreSQL HNSW index thrashing
+> via mid-flight I/O monitoring and hot-swap to sequential scan.
+
+---
+
+## Project Structure
+
+```
+fvs_engine/
+├── config.py                          # Central configuration (DB, table, params)
+├── requirements.txt                   # Python dependencies
+│
+├── sql/
+│   ├── schema.sql                     # PostgreSQL schema (run once)
+│   └── fvs_engine_function.sql        # PL/pgSQL fvs_search() function
+│
+├── phase1_oracle/
+│   ├── load_dataset.py                # Load PathVQA + generate embeddings
+│   ├── oracle_baseline.py             # Baseline benchmarker + Planner Regret
+│   └── planner_regret_viz.py          # Deep-dive Planner Regret plots
+│
+├── phase2_plpgsql/
+│   └── cursor_sandbox.py             # Test cursor loop with hardcoded budget
+│
+├── phase3_bailout/
+│   ├── fvs_engine.py                  # Live bailout + hot-swap engine
+│   └── budget_bridge.py              # Interface to Pranay's GBDT estimator
+│
+├── phase4_benchmark/
+│   └── run_benchmark.py              # End-to-end benchmark + all paper plots
+│
+├── utils/
+│   └── buffer_monitor.py             # Real-time pg_buffercache watcher
+│
+├── data/
+│   └── query_vectors.npy             # (generated) query vectors for testing
+│
+└── results/
+    ├── phase1_oracle_baseline.csv    # (generated) oracle telemetry
+    ├── phase2_cursor_sandbox.csv     # (generated) cursor sandbox telemetry
+    ├── phase3_fvs_engine.csv         # (generated) FVS engine telemetry
+    └── plots/                        # (generated) all paper figures
+        ├── fig0_planner_regret_per_query.png
+        ├── fig1_latency_cdf.png
+        ├── fig2_pages_boxplot.png
+        ├── fig3_recall_bar.png
+        ├── fig4_planner_regret.png
+        ├── fig5_bailout_timeline.png
+        └── fig6_io_latency_scatter.png
+```
+
+---
+
+## Prerequisites
+
+### 1. PostgreSQL + pgvector
+
+```bash
+# macOS
+brew install postgresql@16
+brew install pgvector
+
+# Start PostgreSQL
+brew services start postgresql@16
+
+# Create the database
+createdb pathvqa
+```
+
+### 2. Enable Extensions
+
+```sql
+-- Connect to the pathvqa DB
+psql -U postgres -d pathvqa
+
+-- Install extensions
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+```
+
+### 3. Python Dependencies
+
+```bash
+cd fvs_engine/
+pip install -r requirements.txt
+```
+
+---
+
+## Setup
+
+### Step 1 — Deploy the Schema
+
+```bash
+psql -U postgres -d pathvqa -f sql/schema.sql
+```
+
+### Step 2 — Deploy the PL/pgSQL Function
+
+```bash
+psql -U postgres -d pathvqa -f sql/fvs_engine_function.sql
+```
+
+### Step 3 — Configure Connection
+
+Copy `.env.example` to `.env` and edit:
+
+```bash
+cp .env.example .env
+```
+
+```ini
+PG_HOST=localhost
+PG_PORT=5432
+PG_DB=pathvqa
+PG_USER=postgres
+PG_PASSWORD=
+```
+
+---
+
+## Running the Phases
+
+### Phase 1A — Load Data
+
+```bash
+# Using real PathVQA dataset:
+python phase1_oracle/load_dataset.py --data-dir /path/to/pathvqa/ --model clip
+
+# Dry-run with synthetic data (50K rows, clustered like real embeddings):
+python phase1_oracle/load_dataset.py --synthetic --rows 50000 --replace
+```
+
+`--replace` empties the table first (without it rows are appended, and the
+table has no unique key, so reloading duplicates data). Synthetic embeddings
+are **clustered** (100 clusters on a 32-d latent subspace) by default; pass
+`--uniform` for isotropic random vectors — the HNSW worst case (recall ≈ 0.19
+vs ≈ 0.95 clustered), useful only as a stress test.
+
+### Phase 1A' — Filtered Workload (label interference)
+
+```bash
+python phase1_oracle/generate_workload.py   # 50 queries × {1,10,50}% × {positive,none,negative}
+```
+
+Tags rows so each workload entry is a filtered query
+(`WHERE fvs_tags @> ARRAY[tag]`), with matching rows sampled by distance rank to
+the query (method of Lu et al., SIGMOD'26 §4.2). Negative correlation = the
+query's neighbourhood contains no matches, the case where HNSW thrashes.
+Exports `data/workload.csv` + `data/workload_vectors.npy` for the probe.
+Phases 1B–3 automatically run this workload when it exists.
+
+### Phase 1B — Oracle Baseline
+
+```bash
+# Run 200 queries across all 3 planner modes
+python phase1_oracle/oracle_baseline.py --queries 200 --k 10
+
+# With negative-correlation injection (simulates label interference):
+python phase1_oracle/oracle_baseline.py --queries 200 --k 10 --inject-nc
+```
+
+**Output:** `results/phase1_oracle_baseline.csv`  
+**Key metric:** Planner Regret = latency(force_index) − latency(force_seqscan)
+
+### Phase 2 — Cursor Sandbox
+
+```bash
+# Test cursor loop with hardcoded 500-page budget
+python phase2_plpgsql/cursor_sandbox.py --queries 20 --budget 500 --batch 2
+```
+
+**Output:** `results/phase2_cursor_sandbox.csv`
+
+Add `--no-scan-guard` to disable the in-scan budget guard (see below) and use
+only the between-batch checkpoints — the ablation baseline.
+
+### How the budget is enforced (two kill switches)
+
+1. **Between batches** — after every `--batch` rows, `fvs_search()` reads the
+   backend's page counter and bails out if over budget.
+2. **Inside the scan** — `fvs_scan_guard()` sits in the cursor's `WHERE`
+   clause and runs on *every* candidate tuple pgvector produces (including
+   ones the filter rejects). Over budget, it raises `FVS01`; `fvs_search()`
+   catches it and hot-swaps. This is needed because pgvector can't return a
+   row until one passes the filter: with a negatively correlated filter a
+   single FETCH reads 20K+ pages, so check (1) alone fires far too late.
+
+Each fallback row reports `source` = `seqscan` or `prefilter` (the plan the
+planner actually chose) and `reroute` = `budget_in_scan`,
+`budget_between_batches` or `exhausted`.
+
+### Phase 3 — Live FVS Engine
+
+```bash
+# Without ML budget (uses config default):
+python phase3_bailout/fvs_engine.py --queries 50 --k 10
+
+# With Pranay's GBDT model:
+python phase3_bailout/fvs_engine.py --queries 50 --budget-model data/gbdt_budget.pkl
+
+# Generate a mock model for testing (before Pranay's model is ready):
+python phase3_bailout/budget_bridge.py
+python phase3_bailout/fvs_engine.py --queries 50 --budget-model data/gbdt_budget_mock.pkl
+```
+
+**Output:** `results/phase3_fvs_engine.csv`
+
+### Phase 4 — Full Benchmark + Paper Plots
+
+```bash
+# Run everything end-to-end:
+python phase4_benchmark/run_benchmark.py --full --queries 200
+
+# Just regenerate plots from existing CSVs:
+python phase4_benchmark/run_benchmark.py --plots-only
+```
+
+**Output:** `results/plots/fig1_latency_cdf.png` through `fig6_...`
+
+---
+
+## Diagnostic Tools
+
+### Live Buffer Monitor (run in separate terminal)
+
+```bash
+python utils/buffer_monitor.py --interval 1.0 --table pathvqa
+```
+
+Prints real-time pg_buffercache stats so you can watch I/O thrashing happen.
+
+### Planner Regret Deep-Dive
+
+```bash
+python phase1_oracle/planner_regret_viz.py
+```
+
+---
+
+## Key SQL Queries (manual testing)
+
+```sql
+-- Check HNSW index exists
+\d pathvqa_hnsw_idx
+
+-- Run one FVS search manually (k=10, budget=300 pages, batch=50)
+SELECT rank, id, distance, source, pages_at_fetch
+FROM fvs_search('[0.1, 0.2, ...]'::vector, 10, 300, 50);
+-- args: vector, k, budget, batch, filter tag (NULL), in-scan guard (TRUE)
+
+-- Verify the fvs_search() cursor walks the HNSW index
+-- (expect "Index Scan using pathvqa_hnsw_idx")
+SELECT * FROM fvs_cursor_plan('[0.1, 0.2, ...]'::vector);
+
+-- Show the guarded cursor plan (fvs_scan_guard must come first in Filter:)
+SELECT * FROM fvs_cursor_plan('[0.1, 0.2, ...]'::vector, 17, TRUE);
+
+-- Pages read by THIS session for pathvqa + indexes + TOAST (take deltas)
+SELECT fvs_pages_read_by_backend();
+
+-- Count buffer pages for pathvqa (cache residency only, not pages read)
+SELECT COUNT(*) FROM pg_buffercache bc
+JOIN pg_class pc ON bc.relfilenode = pc.relfilenode
+WHERE pc.relname = 'pathvqa';
+
+-- View all telemetry logs
+SELECT * FROM fvs_query_log ORDER BY ran_at DESC LIMIT 20;
+
+-- Force HNSW index (for Oracle baseline)
+SET enable_seqscan = OFF;
+SELECT id FROM pathvqa ORDER BY embedding <=> '[...]'::vector LIMIT 10;
+```
+
+---
+
+## Integration with Pranay (Member 1)
+
+| What Pranay gives Aryan | Format | Where it's used |
+|---|---|---|
+| Trained GBDT model | `.pkl` (sklearn/LightGBM Pipeline) | `--budget-model` flag in Phase 3 |
+| Feature schema | Python dict / README | `budget_bridge.py::extract_features()` |
+| Phase 1 training data | Aryan's oracle CSV | Pranay trains his GBDT on this |
+
+**Data flow:**
+```
+Aryan Phase 1 CSV  →  Pranay trains GBDT  →  Pranay gives .pkl
+                                                      ↓
+Aryan Phase 3 engine reads .pkl via budget_bridge.py::GBDTBudgetBridge
+```
+
+---
+
+## Paper Claims This Code Proves
+
+1. **Planner Regret is real** — Oracle baseline shows HNSW index causes more I/O thrashing than seqscan on negatively-correlated PathVQA data.
+2. **FVS engine successfully bails out** — Phase 3 logs show cursor closure events at the budget boundary.
+3. **Hot-swap preserves correctness** — Recall@K stays within acceptable range despite mid-flight engine switch.
+4. **I/O savings are significant** — Page read counts drop substantially when FVS engine bails out vs letting HNSW run wild.
+
+---
+
+*FVS Execution Engine — CS 594 Research Project*  
+*Aryan (Member 2) | University of Illinois Chicago*
+
