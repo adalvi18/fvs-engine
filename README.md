@@ -43,15 +43,16 @@ fvs_engine/
 └── results/
     ├── phase1_oracle_baseline.csv    # (generated) oracle telemetry
     ├── phase2_cursor_sandbox.csv     # (generated) cursor sandbox telemetry
-    ├── phase3_fvs_engine.csv         # (generated) FVS engine telemetry
+    ├── phase3_<variant>.csv          # (generated) one per engine variant
+    ├── phase4_summary.csv            # (generated) per-approach totals vs planner
+    ├── phase4_by_cell.csv            # (generated) per approach × cell
     └── plots/                        # (generated) all paper figures
-        ├── fig0_planner_regret_per_query.png
-        ├── fig1_latency_cdf.png
-        ├── fig2_pages_boxplot.png
-        ├── fig3_recall_bar.png
-        ├── fig4_planner_regret.png
-        ├── fig5_bailout_timeline.png
-        └── fig6_io_latency_scatter.png
+        ├── fig0_*.png                 # Phase 1 regret deep-dive (planner_regret_viz.py)
+        ├── fig1_pages_by_cell.png
+        ├── fig2_totals_vs_planner.png
+        ├── fig3_guard_ablation.png
+        ├── fig4_latency_cdf.png
+        └── fig5_recall.png
 ```
 
 ---
@@ -203,31 +204,46 @@ planner actually chose) and `reroute` = `skip_hnsw`, `budget_in_scan`,
 
 ### Phase 3 — Live FVS Engine
 
-```bash
-# Without ML budget (uses config default):
-python phase3_bailout/fvs_engine.py --queries 50 --k 10
-
-# With Pranay's GBDT model:
-python phase3_bailout/fvs_engine.py --queries 50 --budget-model data/gbdt_budget.pkl
-
-# Generate a mock model for testing (before Pranay's model is ready):
-python phase3_bailout/budget_bridge.py
-python phase3_bailout/fvs_engine.py --queries 50 --budget-model data/gbdt_budget_mock.pkl
-```
-
-**Output:** `results/phase3_fvs_engine.csv`
-
-### Phase 4 — Full Benchmark + Paper Plots
+Each run is a named **variant** and writes `results/phase3_<variant>.csv`.
 
 ```bash
-# Run everything end-to-end:
-python phase4_benchmark/run_benchmark.py --full --queries 200
+# Fixed budget for every query (no ML), guard on / off (ablation):
+python phase3_bailout/fvs_engine.py --queries 450 --budget-source fixed --budget 3000
+python phase3_bailout/fvs_engine.py --queries 450 --budget-source fixed --budget 3000 --no-scan-guard
 
-# Just regenerate plots from existing CSVs:
-python phase4_benchmark/run_benchmark.py --plots-only
+# UPPER BOUNDS (budgets read from the measured Phase 1 costs; not learned results):
+python phase3_bailout/fvs_engine.py --queries 450 --budget-source oracle-budget  # perfect budget
+python phase3_bailout/fvs_engine.py --queries 450 --budget-source oracle-route   # perfect routing
+
+# Pranay's GBDT model:
+python phase3_bailout/fvs_engine.py --queries 450 --budget-model data/gbdt_budget.pkl
 ```
 
-**Output:** `results/plots/fig1_latency_cdf.png` through `fig6_...`
+`oracle-budget` sets each query's budget to its true cheapest-fallback cost
+(the ski-rental budget). `oracle-route` skips HNSW whenever the fallback is
+cheaper, else gives an unlimited budget. Together they bracket what a
+budget model can achieve.
+
+### Phase 4 — Full Benchmark + Paper Figures
+
+```bash
+python phase4_benchmark/run_benchmark.py --plots-only          # from existing CSVs
+python phase4_benchmark/run_benchmark.py --full --queries 450  # rerun Phase 1 + all Phase 3 variants
+```
+
+Compares every Phase 3 variant against **stock PostgreSQL** (the planner's own
+choice), plus forced-index and best-exact-plan baselines.
+
+**Output:** `results/phase4_summary.csv`, `results/phase4_by_cell.csv`, and
+`results/plots/`:
+
+| Figure | Shows |
+|---|---|
+| `fig1_pages_by_cell.png` | Mean pages per query in each selectivity × correlation cell |
+| `fig2_totals_vs_planner.png` | Total pages and mean latency per approach vs the planner |
+| `fig3_guard_ablation.png` | In-scan guard on vs off (negative-correlation cells) |
+| `fig4_latency_cdf.png` | Latency distribution |
+| `fig5_recall.png` | Recall@10 per approach |
 
 ---
 

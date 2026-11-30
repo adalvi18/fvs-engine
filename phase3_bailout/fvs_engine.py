@@ -13,7 +13,7 @@ Architecture
                            │
                            ▼
                  ┌─────────────────────┐
-   query_vec ───►│   fvs_search()      │◄── pg_buffercache polling
+   query_vec ───►│   fvs_search()      │◄── backend page counters
                  │   PL/pgSQL cursor   │
                  │   mid-flight bailout│
                  └─────────────────────┘
@@ -27,6 +27,11 @@ Usage
 ─────
   python phase3_bailout/fvs_engine.py --queries 50 --k 10
   python phase3_bailout/fvs_engine.py --budget-model path/to/gbdt_budget.pkl
+  python phase3_bailout/fvs_engine.py --budget-source fixed --budget 3000
+  python phase3_bailout/fvs_engine.py --budget-source oracle-budget   # upper bound
+  python phase3_bailout/fvs_engine.py --budget-source oracle-route    # upper bound
+  Add --no-scan-guard for the between-batch-only ablation.
+  Output: results/phase3_<variant>.csv
 """
 
 import argparse
@@ -85,6 +90,51 @@ class BudgetEstimator(GBDTBudgetBridge):
             else:
                 print(f"  → No GBDT model provided. Using default budget: "
                       f"{config.DEFAULT_IO_BUDGET_PAGES} pages")
+
+
+class FixedBudgetEstimator:
+    """Same budget for every query (the no-ML baseline)."""
+
+    def __init__(self, pages: int):
+        self.pages = int(pages)
+
+    def predict_budget(self, query_vec, context=None) -> int:
+        return self.pages
+
+
+class OracleBudgetEstimator:
+    """
+    UPPER BOUNDS, not predictors: they read the measured Phase 1 costs of the
+    very query being run. They show how good the engine would be with a
+    perfect budget model / perfect probe, and so what Pranay's model is
+    worth. Never report them as a learned result.
+
+      kind="budget"  budget = true cost of the cheapest exact fallback
+                     (min force_seqscan / force_prefilter pages). The
+                     ski-rental budget: total <= 2x the better plan.
+      kind="route"   perfect routing: skip HNSW (budget 0) when the fallback
+                     is cheaper than the index, else an unlimited budget.
+    """
+
+    def __init__(self, kind: str, oracle_csv: str = config.ORACLE_RESULTS_CSV):
+        import pandas as pd
+        path = Path(__file__).resolve().parent.parent / oracle_csv
+        df = pd.read_csv(path)
+        piv = df.pivot_table(index="tag", columns="mode", values="pages_read", aggfunc="mean")
+        self.fallback = piv[["force_seqscan", "force_prefilter"]].min(axis=1).to_dict()
+        self.index = piv["force_index"].to_dict()
+        self.kind = kind
+
+    def predict_budget(self, query_vec, context=None) -> int:
+        from phase3_bailout.budget_bridge import clamp_budget
+        tag = (context or {}).get("filter_tag")
+        if tag not in self.fallback:
+            raise KeyError(f"tag {tag} not in the Phase 1 oracle CSV; rerun oracle_baseline.py")
+        if self.kind == "budget":
+            return clamp_budget(self.fallback[tag])
+        if self.kind == "route":
+            return 0 if self.fallback[tag] < self.index[tag] else config.BUDGET_MAX_PAGES
+        raise ValueError(self.kind)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -256,9 +306,10 @@ def run_fvs_engine(
     budget_estimator: BudgetEstimator,
     compute_recall: bool = True,
     scan_guard: bool = True,
+    variant: str = "fvs_engine",
 ):
     print(f"\n{'='*60}")
-    print(f"  FVS ENGINE — Phase 3: Live Bailout + Hot-Swap")
+    print(f"  FVS ENGINE — Phase 3: Live Bailout + Hot-Swap  [{variant}]")
     print(f"  Queries: {num_queries}  |  K: {k}  |  Batch: {batch_size}  |  In-scan guard: {scan_guard}")
     print(f"{'='*60}\n")
 
@@ -274,7 +325,7 @@ def run_fvs_engine(
     if entries and not check_cursor_uses_hnsw(conn, entries[0]["vec"], entries[0]["tag"]):
         print("  ⚠  Continuing, but 'hnsw' rows are NOT index results.\n")
 
-    out_path = Path(__file__).parent.parent / "results" / "phase3_fvs_engine.csv"
+    out_path = Path(__file__).parent.parent / "results" / f"phase3_{variant}.csv"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     fieldnames = [
@@ -282,7 +333,7 @@ def run_fvs_engine(
         "hnsw_rows", "seqscan_rows", "bailed_out", "bail_page",
         "recall_at_k", "total_rows",
         "reroute_reason", "fallback_plan", "scan_guard",
-        "tag", "selectivity", "correlation",
+        "tag", "selectivity", "correlation", "variant",
     ]
 
     all_results = []
@@ -351,6 +402,7 @@ def run_fvs_engine(
                 "tag":           tag,
                 "selectivity":   entry["selectivity"],
                 "correlation":   entry["correlation"],
+                "variant":       variant,
             }
             writer.writerow(csv_record)
             all_results.append(csv_record)
@@ -366,7 +418,7 @@ def run_fvs_engine(
 
             print(
                 f"  [{q_idx:03d}] {bail_flag} | "
-                f"budget={budget:4d}pg | "
+                f"budget={budget:6d}pg | "
                 f"used={result['max_pages_read']:4d}pg | "
                 f"lat={result['latency_ms']:7.1f}ms | "
                 f"recall={recall:.3f} | "
@@ -411,9 +463,29 @@ def main():
                         help="Skip recall computation (faster runs)")
     parser.add_argument("--no-scan-guard", action="store_true",
                         help="Disable the in-scan budget guard (between-batch checks only)")
+    parser.add_argument("--budget-source", default="model",
+                        choices=["model", "fixed", "oracle-budget", "oracle-route"],
+                        help="model: --budget-model (or the config default); fixed: --budget "
+                             "for every query; oracle-*: upper bounds from the Phase 1 CSV")
+    parser.add_argument("--budget",       type=int,  default=config.DEFAULT_IO_BUDGET_PAGES,
+                        help="Pages per query for --budget-source fixed")
+    parser.add_argument("--variant",      type=str,  default=None,
+                        help="Run name; output goes to results/phase3_<variant>.csv "
+                             "(default: derived from the budget source and guard)")
     args = parser.parse_args()
 
-    estimator = BudgetEstimator(model_path=args.budget_model)
+    if args.budget_source == "model":
+        estimator = BudgetEstimator(model_path=args.budget_model)
+        default_variant = "model" if args.budget_model else "default_budget"
+    elif args.budget_source == "fixed":
+        estimator = FixedBudgetEstimator(args.budget)
+        default_variant = f"fixed{args.budget}"
+    else:
+        kind = args.budget_source.split("-", 1)[1]
+        estimator = OracleBudgetEstimator(kind)
+        default_variant = f"oracle_{kind}"
+    variant = args.variant or (default_variant + ("_noguard" if args.no_scan_guard else ""))
+
     run_fvs_engine(
         num_queries=args.queries,
         k=args.k,
@@ -421,9 +493,9 @@ def main():
         budget_estimator=estimator,
         compute_recall=not args.no_recall,
         scan_guard=not args.no_scan_guard,
+        variant=variant,
     )
 
 
 if __name__ == "__main__":
     main()
-

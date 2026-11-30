@@ -1,0 +1,11 @@
+approach,queries,total_pages,mean_pages,p95_pages,mean_latency_ms,p95_latency_ms,recall,pages_vs_planner_%,latency_vs_planner_%
+"Engine, perfect routing (bound)",450,877426,1949.84,7137.05,3.02,12.0,0.98,-6.89,47.85
+Stock PostgreSQL (planner),450,942364,2094.14,7137.05,2.04,7.48,0.98,0.0,0.0
+"Engine, perfect budget (bound)",450,1085406,2412.01,7137.05,3.4,11.14,0.98,15.18,66.23
+"Engine, perfect budget, no in-scan guard",450,1526621,3392.49,12210.4,3.63,13.7,0.98,62.0,77.63
+HNSW index forced,450,2283221,5073.82,27708.15,4.74,29.53,0.95,142.29,131.62
+"Engine, fixed 3K budget, no in-scan guard",450,3293134,7318.08,22814.0,6.09,17.83,0.99,249.45,197.95
+"Engine, fixed 3K budget",450,3795281,8433.96,81291.0,7.15,51.88,0.99,302.74,249.48
+Best exact plan,450,14687916,32639.81,78312.0,17.9,45.95,1.0,1458.62,775.33
+Pre-filter forced,450,14687916,32639.81,78312.0,17.9,45.95,1.0,1458.62,775.33
+Seq scan forced,450,15611400,34692.0,79192.0,30.26,56.36,1.0,1556.62,1380.01

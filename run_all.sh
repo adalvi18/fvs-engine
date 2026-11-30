@@ -107,24 +107,27 @@ python3 phase2_plpgsql/cursor_sandbox.py \
   --budget 500 \
   --batch 2
 
-# ── Phase 3: FVS engine ───────────────────────────────────────────────────────
+# ── Phase 3: FVS engine variants ─────────────────────────────────────────────
 echo ""
-echo "▶ Phase 3: FVS engine (live bailout + hot-swap)..."
+echo "▶ Phase 3: FVS engine variants (live bailout + hot-swap)..."
+P3="python3 phase3_bailout/fvs_engine.py --queries $QUERIES --k $K"
+$P3 --budget-source fixed --budget 3000
+$P3 --budget-source fixed --budget 3000 --no-scan-guard
+$P3 --budget-source oracle-budget               # upper bound: perfect budget
+$P3 --budget-source oracle-budget --no-scan-guard
+$P3 --budget-source oracle-route                # upper bound: perfect routing
 
-# If no budget model provided, generate mock one first
+# Pranay's model, or the plumbing mock if none was given
 if [ -z "$BUDGET_MODEL" ]; then
   echo "  → No --budget-model provided. Generating mock GBDT model..."
   # Import as a module (not `python3 phase3_bailout/budget_bridge.py`): run as a
   # script, pickle records the class as __main__.MockBudgetModel and
   # fvs_engine.py can't unpickle it, silently falling back to the default budget.
   python3 -c "from phase3_bailout.budget_bridge import create_mock_model_pkl; create_mock_model_pkl()"
-  BUDGET_MODEL="data/gbdt_budget_mock.pkl"
+  $P3 --budget-model data/gbdt_budget_mock.pkl --variant mock_model
+else
+  $P3 --budget-model "$BUDGET_MODEL" --variant model
 fi
-
-python3 phase3_bailout/fvs_engine.py \
-  --queries "$QUERIES" \
-  --k "$K" \
-  --budget-model "$BUDGET_MODEL"
 
 # ── Phase 4: Benchmark + plots ────────────────────────────────────────────────
 echo ""
@@ -140,8 +143,9 @@ echo ""
 echo "  Results:"
 echo "    results/phase1_oracle_baseline.csv"
 echo "    results/phase2_cursor_sandbox.csv"
-echo "    results/phase3_fvs_engine.csv"
-echo "    results/plots/fig1_latency_cdf.png  (+ 5 more)"
+echo "    results/phase3_<variant>.csv  (one per engine variant)"
+echo "    results/phase4_summary.csv, results/phase4_by_cell.csv"
+echo "    results/plots/fig1_pages_by_cell.png  (+ 4 more)"
 echo ""
 echo "  To regenerate plots only:"
 echo "    python3 phase4_benchmark/run_benchmark.py --plots-only"
