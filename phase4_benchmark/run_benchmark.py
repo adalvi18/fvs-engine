@@ -13,6 +13,7 @@ Inputs
 
 Approaches
   planner        stock PostgreSQL (mode "normal")                   <- reference
+  pgv_*          stock PostgreSQL + one pgvector knob (scan cap / relaxed order)
   force_index    HNSW index forced
   best_exact     cheaper of force_seqscan / force_prefilter per query
   fvs:<variant>  engine runs. Variants named oracle_* are UPPER BOUNDS
@@ -27,6 +28,7 @@ Outputs
   results/plots/fig3_guard_ablation.png
   results/plots/fig4_latency_cdf.png
   results/plots/fig5_recall.png
+  results/plots/fig6_tradeoff_hard_cell.png
 
 Usage
   python phase4_benchmark/run_benchmark.py --plots-only
@@ -69,7 +71,9 @@ MAIN = [
     ("planner",              "Stock PostgreSQL (planner)"),
     ("force_index",          "HNSW index forced"),
     ("best_exact",           "Best exact plan"),
+    ("pgv_cap2000",          "PostgreSQL + pgvector 2K-tuple cap"),
     ("fvs:fixed3000",        "Engine, fixed 3K budget"),
+    ("fvs:planner_estimate", "Engine, PostgreSQL-estimated budget"),
     ("fvs:oracle_budget",    "Engine, perfect budget (bound)"),
     ("fvs:oracle_route",     "Engine, perfect routing (bound)"),
 ]
@@ -94,7 +98,11 @@ def label(key: str) -> str:
         return label(key[:-8]).replace(" (bound)", "") + ", no in-scan guard"
     if key.startswith("fvs:"):
         return "Engine, " + key[4:].replace("_", " ")
-    return {"force_seqscan": "Seq scan forced", "force_prefilter": "Pre-filter forced"}.get(key, key)
+    if key.startswith("pgv_cap"):
+        n = int(key[len("pgv_cap"):])
+        return f"PostgreSQL + pgvector {n // 1000}K-tuple cap"
+    return {"force_seqscan": "Seq scan forced", "force_prefilter": "Pre-filter forced",
+            "pgv_relaxed": "PostgreSQL + pgvector relaxed order"}.get(key, key)
 
 
 def save_fig(fig, name: str):
@@ -290,6 +298,7 @@ def fig_totals(summary_raw):
     Full-scan plans (~15x the planner) are left to the table: drawn here they
     squash the differences that matter into a sliver."""
     s = summary_raw.drop(index=["best_exact", "force_seqscan", "force_prefilter"], errors="ignore")
+    s = s[~s.index.str.endswith("_noguard")]   # ablations live in fig3
     s = s.sort_values("total_pages", ascending=False)
     colors = [COLOR.get(k, NEUTRAL) for k in s.index]
     labels = [label(k) for k in s.index]
@@ -374,6 +383,60 @@ def fig_recall(summary_raw):
     save_fig(fig, "fig5_recall.png")
 
 
+def fig_tradeoff(df, by_cell):
+    """
+    Pages vs recall in the hard cell (two-tag, 1%, negative). pgvector's scan
+    cap saves pages there by returning fewer than K rows; the table of totals
+    alone would rank it first. This puts both axes on one view.
+    """
+    cell = ("conjunction", 0.01, "negative")
+    sub = by_cell.set_index(CELL).sort_index()
+    if cell not in sub.index:
+        print("  ⚠  No two-tag negative cell; skipping fig6")
+        return
+    sub = sub.loc[[cell]].reset_index().set_index("approach")
+    keep = [a for a in sub.index
+            if not a.endswith("_noguard") and a not in ("force_seqscan", "force_prefilter")]
+    sub = sub.loc[keep]
+    # Merge points that coincide (same pages within 3% and same recall):
+    # one marker, labels joined.
+    pts = []
+    for a, r in sub.sort_values("mean_pages").iterrows():
+        for p in pts:
+            if abs(r["recall"] - p["y"]) < 0.01 and abs(r["mean_pages"] / p["x"] - 1) < 0.03:
+                p["names"].append(a)
+                break
+        else:
+            pts.append({"x": r["mean_pages"], "y": r["recall"], "names": [a]})
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    # Points sharing a recall band: stack their labels downward (into the
+    # empty area under the band) with leader lines, one row per point.
+    from collections import Counter
+    band_of = lambda y: round(y * 20)          # 0.05-wide recall bands
+    crowd = Counter(band_of(p["y"]) for p in pts)
+    seen = Counter()
+    for p in pts:
+        band = band_of(p["y"])
+        i = seen[band]
+        seen[band] += 1
+        dy = -18 * (i + 1) if crowd[band] > 1 else 0
+        color = COLOR.get(p["names"][0], NEUTRAL)
+        ax.scatter(p["x"], p["y"], s=70, color=color, zorder=3, edgecolor="white", linewidth=1.5)
+        text = " / ".join(label(n) for n in p["names"])
+        ax.annotate(text, (p["x"], p["y"]), xytext=(8, dy), textcoords="offset points",
+                    va="center", fontsize=7.5, color=TEXT,
+                    arrowprops=dict(arrowstyle="-", color="#bbbbbb", lw=0.6) if dy else None)
+    ax.set_xscale("log")
+    ax.set_xlabel("Mean 8KB pages read per query (log)")
+    ax.set_ylabel(f"Mean recall@{config.DEFAULT_K}")
+    ax.set_ylim(-0.08, 1.15)
+    ax.set_xlim(right=ax.get_xlim()[1] * 2.2)    # room for labels on the right
+    ax.set_title("Two-tag 1% negative filters: I/O vs result quality "
+                 "(better = further left and higher)", fontsize=9.5)
+    save_fig(fig, "fig6_tradeoff_hard_cell.png")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  ORCHESTRATION
 # ─────────────────────────────────────────────────────────────────────────────
@@ -381,6 +444,7 @@ def fig_recall(summary_raw):
 PHASE3_RUNS = [
     dict(source="fixed", budget=config.DEFAULT_IO_BUDGET_PAGES, guard=True),
     dict(source="fixed", budget=config.DEFAULT_IO_BUDGET_PAGES, guard=False),
+    dict(source="planner-estimate", guard=True),
     dict(source="oracle-budget", guard=True),
     dict(source="oracle-budget", guard=False),
     dict(source="oracle-route", guard=True),
@@ -391,7 +455,8 @@ def run_full_benchmark(num_queries: int, k: int, budget_model: str, batch: int):
     """Phase 1 oracle, then every Phase 3 variant (+ the model run if given)."""
     from phase1_oracle.oracle_baseline import run_oracle_baseline
     from phase3_bailout.fvs_engine import (BudgetEstimator, FixedBudgetEstimator,
-                                           OracleBudgetEstimator, run_fvs_engine)
+                                           OracleBudgetEstimator, PlannerEstimateBudgetEstimator,
+                                           run_fvs_engine)
     print(f"\n  Running Phase 1 oracle (n={num_queries})...")
     run_oracle_baseline(num_queries=num_queries, k=k,
                         output_csv=config.ORACLE_RESULTS_CSV, inject_nc=False)
@@ -402,6 +467,8 @@ def run_full_benchmark(num_queries: int, k: int, budget_model: str, batch: int):
     for r in runs:
         if r["source"] == "fixed":
             est, name = FixedBudgetEstimator(r["budget"]), f"fixed{r['budget']}"
+        elif r["source"] == "planner-estimate":
+            est, name = PlannerEstimateBudgetEstimator(), "planner_estimate"
         elif r["source"] == "model":
             est, name = BudgetEstimator(model_path=budget_model), "model"
         else:
@@ -432,6 +499,7 @@ def run_plots():
     fig_guard_ablation(df, by_cell)
     fig_latency_cdf(df)
     fig_recall(raw)
+    fig_tradeoff(df, by_cell)
     print_tables(summary, by_cell, df)
 
 

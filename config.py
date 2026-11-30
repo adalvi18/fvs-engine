@@ -81,6 +81,9 @@ ORACLE_FORCE_MODES   = [
     "force_index",      # SET enable_seqscan = OFF
     "force_seqscan",    # SET enable_indexscan = OFF, enable_bitmapscan = OFF
     "force_prefilter",  # GIN bitmap pre-filter on fvs_tags, then exact distance
+    # pgvector's own controls on top of the planner's choice (baselines a DBA
+    # could use instead of the engine; see oracle_baseline.PGVECTOR_MODES)
+    "pgv_cap1000", "pgv_cap2000", "pgv_cap5000", "pgv_relaxed",
 ]
 
 # ─────────────────────────────────────────────

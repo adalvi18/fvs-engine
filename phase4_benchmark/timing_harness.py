@@ -25,8 +25,10 @@ Method
   server restart + OS cache purge per run and is not measured here.
 
 Approaches (names match phase4_benchmark/run_benchmark.py)
-  planner, force_index, force_seqscan, force_prefilter
-  fvs:fixed3000, fvs:fixed3000_noguard, fvs:oracle_budget,
+  planner, force_index, force_seqscan, force_prefilter,
+  pgv_cap1000, pgv_cap2000, pgv_cap5000, pgv_relaxed   (pgvector's own knobs)
+  fvs:fixed3000, fvs:fixed3000_noguard, fvs:planner_estimate (no-ML budget),
+  fvs:oracle_budget,
   fvs:oracle_budget_noguard, fvs:oracle_route   (+ fvs:model with --budget-model)
   oracle_* budgets are UPPER BOUNDS read from the Phase 1 CSV.
 
@@ -56,18 +58,15 @@ import psycopg2
 
 from phase1_oracle.oracle_baseline import set_planner_mode
 from phase3_bailout.fvs_engine import (BudgetEstimator, FixedBudgetEstimator,
-                                       OracleBudgetEstimator)
+                                       OracleBudgetEstimator, PlannerEstimateBudgetEstimator)
 from utils.workload import apply_hnsw_settings, filter_clause, load_workload, vec_to_pg_literal
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results"
 
-PLANNER_MODES = {           # approach name -> oracle_baseline planner mode
-    "planner":         "normal",
-    "force_index":     "force_index",
-    "force_seqscan":   "force_seqscan",
-    "force_prefilter": "force_prefilter",
-}
+# approach name -> oracle_baseline planner mode (every Phase 1 mode; "normal"
+# is called "planner" everywhere in Phase 4)
+PLANNER_MODES = {("planner" if m == "normal" else m): m for m in config.ORACLE_FORCE_MODES}
 
 
 def engine_variants(budget_model: str | None) -> dict:
@@ -76,6 +75,7 @@ def engine_variants(budget_model: str | None) -> dict:
     v = {
         f"fvs:fixed{config.DEFAULT_IO_BUDGET_PAGES}":          (fixed, True),
         f"fvs:fixed{config.DEFAULT_IO_BUDGET_PAGES}_noguard":  (fixed, False),
+        "fvs:planner_estimate":                                (PlannerEstimateBudgetEstimator(), True),
     }
     try:
         ob, orr = OracleBudgetEstimator("budget"), OracleBudgetEstimator("route")

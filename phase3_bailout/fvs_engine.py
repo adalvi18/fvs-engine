@@ -28,6 +28,7 @@ Usage
   python phase3_bailout/fvs_engine.py --queries 50 --k 10
   python phase3_bailout/fvs_engine.py --budget-model path/to/gbdt_budget.pkl
   python phase3_bailout/fvs_engine.py --budget-source fixed --budget 3000
+  python phase3_bailout/fvs_engine.py --budget-source planner-estimate   # no-ML baseline
   python phase3_bailout/fvs_engine.py --budget-source oracle-budget   # upper bound
   python phase3_bailout/fvs_engine.py --budget-source oracle-route    # upper bound
   Add --no-scan-guard for the between-batch-only ablation.
@@ -100,6 +101,44 @@ class FixedBudgetEstimator:
 
     def predict_budget(self, query_vec, context=None) -> int:
         return self.pages
+
+
+class PlannerEstimateBudgetEstimator:
+    """
+    No-ML baseline: budget = PostgreSQL's OWN cost estimate for the fallback
+    plan (index scans off, so seqscan or GIN pre-filter), via EXPLAIN.
+
+    PostgreSQL's cost unit is defined as one sequential page fetch
+    (seq_page_cost = 1.0), so the estimate is used as a page count directly,
+    with no calibration. EXPLAIN plans the query but reads no table pages.
+
+    This is the ski-rental budget computed from the planner's statistics
+    instead of a learned model. It is exactly as good as the planner's
+    selectivity estimate: on the two-tag (conjunction) filters the planner
+    overestimates matches ~9x, so this budget comes out too high. That gap is
+    what a sampling-based probe (Pranay's model) should close.
+    """
+
+    def __init__(self):
+        self.last_cost = None
+
+    def predict_budget(self, query_vec, context=None) -> int:
+        from phase3_bailout.budget_bridge import clamp_budget
+        from utils.workload import filter_clause
+        conn = context["conn"]
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL enable_indexscan = OFF")
+            cur.execute("SET LOCAL enable_seqscan = ON")
+            cur.execute("SET LOCAL enable_bitmapscan = ON")
+            cur.execute(f"""
+                EXPLAIN (FORMAT JSON)
+                SELECT {config.ID_COLUMN} FROM {config.TABLE_NAME}
+                {filter_clause(context.get("filter_tags"))}
+                ORDER BY {config.VECTOR_COLUMN} <=> %s::vector LIMIT %s
+            """, (vec_to_pg_literal(query_vec), context.get("k", config.DEFAULT_K)))
+            self.last_cost = float(cur.fetchone()[0][0]["Plan"]["Total Cost"])
+        conn.rollback()
+        return clamp_budget(self.last_cost)
 
 
 class OracleBudgetEstimator:
@@ -465,9 +504,10 @@ def main():
     parser.add_argument("--no-scan-guard", action="store_true",
                         help="Disable the in-scan budget guard (between-batch checks only)")
     parser.add_argument("--budget-source", default="model",
-                        choices=["model", "fixed", "oracle-budget", "oracle-route"],
+                        choices=["model", "fixed", "planner-estimate", "oracle-budget", "oracle-route"],
                         help="model: --budget-model (or the config default); fixed: --budget "
-                             "for every query; oracle-*: upper bounds from the Phase 1 CSV")
+                             "for every query; planner-estimate: PostgreSQL's own cost estimate "
+                             "of the fallback (no ML); oracle-*: upper bounds from the Phase 1 CSV")
     parser.add_argument("--budget",       type=int,  default=config.DEFAULT_IO_BUDGET_PAGES,
                         help="Pages per query for --budget-source fixed")
     parser.add_argument("--variant",      type=str,  default=None,
@@ -481,6 +521,9 @@ def main():
     elif args.budget_source == "fixed":
         estimator = FixedBudgetEstimator(args.budget)
         default_variant = f"fixed{args.budget}"
+    elif args.budget_source == "planner-estimate":
+        estimator = PlannerEstimateBudgetEstimator()
+        default_variant = "planner_estimate"
     else:
         kind = args.budget_source.split("-", 1)[1]
         estimator = OracleBudgetEstimator(kind)

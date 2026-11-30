@@ -101,8 +101,28 @@ def set_planner_mode(cur, mode: str):
         cur.execute("SET enable_seqscan     = OFF;")
         cur.execute("SET enable_indexscan   = OFF;")
         cur.execute("SET enable_bitmapscan  = ON;")
+    elif mode in PGVECTOR_MODES:
+        # Stock PostgreSQL (planner's own choice) + one pgvector knob a DBA
+        # could set globally instead of using the FVS engine. Must run AFTER
+        # apply_hnsw_settings(), which resets the HNSW knobs to config.
+        set_planner_mode(cur, "normal")
+        guc, value = PGVECTOR_MODES[mode]
+        cur.execute(f"SET {guc} = {value};")
     else:
         raise ValueError(f"Unknown planner mode: {mode!r}")
+
+
+# pgvector's own controls, as baselines (mode -> (setting, value)).
+#   pgv_capN     hnsw.max_scan_tuples = N: the iterative scan gives up after N
+#                index tuples. Caps the thrash, but can return < K rows.
+#   pgv_relaxed  hnsw.iterative_scan = relaxed_order: results may come back
+#                slightly out of distance order, so the scan does less work.
+PGVECTOR_MODES = {
+    "pgv_cap1000": ("hnsw.max_scan_tuples", 1000),
+    "pgv_cap2000": ("hnsw.max_scan_tuples", 2000),
+    "pgv_cap5000": ("hnsw.max_scan_tuples", 5000),
+    "pgv_relaxed": ("hnsw.iterative_scan", "relaxed_order"),
+}
 
 
 def get_pages_in_buffer(cur, table_name: str = config.TABLE_NAME) -> int:
@@ -270,9 +290,10 @@ def run_single_trial(
     Run one query (optionally filtered by workload tag) in one planner mode.
     Returns a dict of telemetry metrics.
     """
-    # Set planner flags + HNSW runtime settings (iterative scan etc.)
-    set_planner_mode(cur, mode)
+    # HNSW runtime settings from config first, then the mode (which may
+    # override an HNSW knob for the pgv_* baselines)
     apply_hnsw_settings(cur, local=False)
+    set_planner_mode(cur, mode)
 
     # Snapshot this backend's page-read counters BEFORE
     pages_before = get_pages_read(cur)

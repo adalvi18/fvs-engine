@@ -722,3 +722,28 @@ class TestConjunctionWorkload:
         db_conn.rollback()
         assert summarize_reroute(rows)["reroute_reason"] == "budget_in_scan"
         assert len(ids) == 10 and len(set(ids)) == 10 and matching == 10
+
+
+@pytest.mark.requires_db
+class TestNewBaselines:
+    def test_pgvector_cap_mode_overrides_config(self, db_conn):
+        """pgv_cap mode must win over apply_hnsw_settings (it runs after it)."""
+        from phase1_oracle.oracle_baseline import set_planner_mode
+        from utils.workload import apply_hnsw_settings
+        with db_conn.cursor() as cur:
+            apply_hnsw_settings(cur, local=False)
+            set_planner_mode(cur, "pgv_cap2000")
+            cur.execute("SHOW hnsw.max_scan_tuples")
+            cap = cur.fetchone()[0]
+            cur.execute("SHOW enable_indexscan")
+            idx = cur.fetchone()[0]
+        db_conn.rollback()
+        assert cap == "2000" and idx == "on"
+
+    def test_planner_estimate_budget(self, db_conn, workload_entry):
+        from phase3_bailout.fvs_engine import PlannerEstimateBudgetEstimator
+        est = PlannerEstimateBudgetEstimator()
+        b = est.predict_budget(workload_entry["vec"], {"filter_tags": workload_entry["filter_tags"],
+                                                       "k": 10, "conn": db_conn})
+        assert isinstance(b, int) and est.last_cost > 0
+        assert b == 0 or b >= config.SKIP_HNSW_BELOW_PAGES

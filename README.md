@@ -52,7 +52,8 @@ fvs_engine/
         ├── fig2_totals_vs_planner.png
         ├── fig3_guard_ablation.png
         ├── fig4_latency_cdf.png
-        └── fig5_recall.png
+        ├── fig5_recall.png
+        └── fig6_tradeoff_hard_cell.png
 ```
 
 ---
@@ -176,6 +177,13 @@ python phase1_oracle/oracle_baseline.py --queries 200 --k 10
 python phase1_oracle/oracle_baseline.py --queries 200 --k 10 --inject-nc
 ```
 
+Modes: `normal` (stock PostgreSQL), `force_index`, `force_seqscan`,
+`force_prefilter`, plus **pgvector's own controls** layered on the planner's
+choice. These are the alternatives a DBA could use instead of the engine:
+`pgv_cap1000/2000/5000` (`hnsw.max_scan_tuples`: the scan gives up after N
+tuples, which caps thrashing but can return fewer than K rows) and
+`pgv_relaxed` (`hnsw.iterative_scan = relaxed_order`).
+
 **Output:** `results/phase1_oracle_baseline.csv`  
 **Key metric:** Planner Regret = latency(force_index) − latency(force_seqscan)
 
@@ -227,11 +235,18 @@ python phase3_bailout/fvs_engine.py --queries 450 --budget-source fixed --budget
 python phase3_bailout/fvs_engine.py --queries 450 --budget-source oracle-budget  # perfect budget
 python phase3_bailout/fvs_engine.py --queries 450 --budget-source oracle-route   # perfect routing
 
+# No-ML baseline: budget = PostgreSQL's own EXPLAIN cost estimate for the fallback
+python phase3_bailout/fvs_engine.py --queries 450 --budget-source planner-estimate
+
 # Pranay's GBDT model:
 python phase3_bailout/fvs_engine.py --queries 450 --budget-model data/gbdt_budget.pkl
 ```
 
-`oracle-budget` sets each query's budget to its true cheapest-fallback cost
+`planner-estimate` uses PostgreSQL's cost unit (one sequential page) as pages,
+uncalibrated. It inherits the planner's errors: about 2.9× too high on two-tag
+filters (the selectivity misestimate), and 3–12× too low on single-tag
+filters, because the cost model ignores fetching each matching row's vector
+from TOAST storage. `oracle-budget` sets each query's budget to its true cheapest-fallback cost
 (the ski-rental budget). `oracle-route` skips HNSW whenever the fallback is
 cheaper, else gives an unlimited budget. Together they bracket what a
 budget model can achieve.
@@ -273,6 +288,7 @@ CIs), `results/timing_by_cell.csv`, `results/phase4_summary.csv`,
 | `fig3_guard_ablation.png` | In-scan guard on vs off (negative-correlation cells) |
 | `fig4_latency_cdf.png` | Latency distribution |
 | `fig5_recall.png` | Recall@10 per approach |
+| `fig6_tradeoff_hard_cell.png` | Pages vs recall on two-tag 1% negative filters. The pgvector scan cap saves pages there by returning fewer than K rows |
 
 ---
 

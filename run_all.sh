@@ -113,6 +113,7 @@ echo "▶ Phase 3: FVS engine variants (live bailout + hot-swap)..."
 P3="python3 phase3_bailout/fvs_engine.py --queries $QUERIES --k $K"
 $P3 --budget-source fixed --budget 3000
 $P3 --budget-source fixed --budget 3000 --no-scan-guard
+$P3 --budget-source planner-estimate            # no-ML budget: PostgreSQL's own cost estimate
 $P3 --budget-source oracle-budget               # upper bound: perfect budget
 $P3 --budget-source oracle-budget --no-scan-guard
 $P3 --budget-source oracle-route                # upper bound: perfect routing
