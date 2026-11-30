@@ -201,7 +201,9 @@ $$;
 --   p_query_vec   VECTOR   — the query embedding (matches column dimensionality)
 --   p_k           INT      — how many results to return (LIMIT K)
 --   p_io_budget   INT      — max logical 8KB page reads (heap + indexes + TOAST)
---                            the HNSW phase may spend before bailing out
+--                            the HNSW phase may spend before bailing out.
+--                            <= 0 = skip HNSW and run the fallback directly
+--                            (the "route" half of Probe & Route).
 --   p_batch_size  INT      — rows fetched between budget checkpoints. Must be
 --                            < p_k, otherwise the only checkpoint happens after
 --                            all K rows are already in hand and the bailout can
@@ -262,8 +264,9 @@ $$;
 --   pages_at_fetch  INT     — logical pages read by this call (HNSW phase
 --                             AND any fallback) when the row was emitted
 --   reroute         TEXT    — on FALLBACK rows: why the fallback ran —
---                             'budget_in_scan' | 'budget_between_batches' |
---                             'exhausted'. NULL on HNSW rows (they are
+--                             'skip_hnsw' | 'budget_in_scan' |
+--                             'budget_between_batches' | 'exhausted'.
+--                             NULL on HNSW rows (they are
 --                             streamed out before the outcome is known).
 --                             No fallback rows ⇒ the query never rerouted.
 -- =============================================================================
@@ -333,79 +336,88 @@ BEGIN
     v_oids        := fvs_budget_rel_oids('pathvqa');
     v_pages_start := fvs_pages_read_by_backend();
 
-    -- No LIMIT: we stream via FETCH. Without LIMIT the planner prefers
-    -- seqscan + sort, so force the index.
-    SET LOCAL enable_seqscan    = OFF;
-    SET LOCAL enable_indexscan  = ON;
-    SET LOCAL enable_bitmapscan = OFF;
+    -- ── ROUTE: skip HNSW entirely? ──────────────────────────────────────────
+    -- A budget <= 0 means the budget model / probe predicts the index will
+    -- thrash: don't pay even the initial graph descent, go straight to the
+    -- fallback (reroute = 'skip_hnsw').
+    IF COALESCE(p_io_budget, 1) <= 0 THEN
+        v_bailed_out := TRUE;
+        v_reroute    := 'skip_hnsw';
+    ELSE
+        -- No LIMIT: we stream via FETCH. Without LIMIT the planner prefers
+        -- seqscan + sort, so force the index.
+        SET LOCAL enable_seqscan    = OFF;
+        SET LOCAL enable_indexscan  = ON;
+        SET LOCAL enable_bitmapscan = OFF;
 
-    -- ── HNSW PHASE (sub-transaction so the in-scan guard can abort it) ───────
-    BEGIN
-        OPEN v_cursor FOR EXECUTE fvs_cursor_sql(p_filter_tag IS NOT NULL, COALESCE(p_scan_guard, FALSE))
-            USING p_query_vec, p_filter_tag, v_oids, v_pages_start::BIGINT, p_io_budget;
+        -- ── HNSW PHASE (sub-transaction so the in-scan guard can abort it) ───────
+        BEGIN
+            OPEN v_cursor FOR EXECUTE fvs_cursor_sql(p_filter_tag IS NOT NULL, COALESCE(p_scan_guard, FALSE))
+                USING p_query_vec, p_filter_tag, v_oids, v_pages_start::BIGINT, p_io_budget;
 
-        -- ── OUTER LOOP: repeats per batch ────────────────────────────────────
-        WHILE v_fetched_total < p_k
-              AND NOT v_bailed_out
-              AND NOT v_cursor_done
-        LOOP
-            v_batch_i := 0;
-
-            -- ── INNER LOOP: fetch one row at a time, up to v_batch_size ──────
-            WHILE v_batch_i < v_batch_size
-                  AND v_fetched_total < p_k
+            -- ── OUTER LOOP: repeats per batch ────────────────────────────────────
+            WHILE v_fetched_total < p_k
+                  AND NOT v_bailed_out
+                  AND NOT v_cursor_done
             LOOP
-                FETCH NEXT FROM v_cursor INTO v_rec;   -- may raise FVS01 (guard)
+                v_batch_i := 0;
 
-                IF NOT FOUND THEN
-                    -- Cursor exhausted (iterative scan hit hnsw.max_scan_tuples)
-                    v_cursor_done := TRUE;
+                -- ── INNER LOOP: fetch one row at a time, up to v_batch_size ──────
+                WHILE v_batch_i < v_batch_size
+                      AND v_fetched_total < p_k
+                LOOP
+                    FETCH NEXT FROM v_cursor INTO v_rec;   -- may raise FVS01 (guard)
+
+                    IF NOT FOUND THEN
+                        -- Cursor exhausted (iterative scan hit hnsw.max_scan_tuples)
+                        v_cursor_done := TRUE;
+                        CLOSE v_cursor;
+                        EXIT;
+                    END IF;
+
+                    -- ── EMIT ROW ─────────────────────────────────────────────────
+                    rank           := v_rank;
+                    id             := v_rec.id;
+                    image_id       := v_rec.image_id;
+                    question       := v_rec.question;
+                    answer         := v_rec.answer;
+                    category       := v_rec.category;
+                    distance       := v_rec.distance;
+                    source         := 'hnsw';
+                    pages_at_fetch := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
+                    reroute        := NULL;   -- outcome not known yet
+                    RETURN NEXT;
+
+                    v_seen_ids      := array_append(v_seen_ids, v_rec.id);
+                    v_fetched_total := v_fetched_total + 1;
+                    v_rank          := v_rank + 1;
+                    v_batch_i       := v_batch_i + 1;
+                END LOOP;
+
+                -- ── BETWEEN-BATCH KILL SWITCH ────────────────────────────────────
+                v_pages_cumulative := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
+                IF v_pages_cumulative >= p_io_budget AND NOT v_cursor_done
+                   AND v_fetched_total < p_k THEN
+                    v_bailed_out := TRUE;
+                    v_reroute    := 'budget_between_batches';
                     CLOSE v_cursor;
                     EXIT;
                 END IF;
-
-                -- ── EMIT ROW ─────────────────────────────────────────────────
-                rank           := v_rank;
-                id             := v_rec.id;
-                image_id       := v_rec.image_id;
-                question       := v_rec.question;
-                answer         := v_rec.answer;
-                category       := v_rec.category;
-                distance       := v_rec.distance;
-                source         := 'hnsw';
-                pages_at_fetch := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
-                reroute        := NULL;   -- outcome not known yet
-                RETURN NEXT;
-
-                v_seen_ids      := array_append(v_seen_ids, v_rec.id);
-                v_fetched_total := v_fetched_total + 1;
-                v_rank          := v_rank + 1;
-                v_batch_i       := v_batch_i + 1;
             END LOOP;
 
-            -- ── BETWEEN-BATCH KILL SWITCH ────────────────────────────────────
-            v_pages_cumulative := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
-            IF v_pages_cumulative >= p_io_budget AND NOT v_cursor_done
-               AND v_fetched_total < p_k THEN
-                v_bailed_out := TRUE;
-                v_reroute    := 'budget_between_batches';
+            -- Close cursor if still open (normal p_k-satisfied exit)
+            IF NOT v_bailed_out AND NOT v_cursor_done THEN
                 CLOSE v_cursor;
-                EXIT;
             END IF;
-        END LOOP;
 
-        -- Close cursor if still open (normal p_k-satisfied exit)
-        IF NOT v_bailed_out AND NOT v_cursor_done THEN
-            CLOSE v_cursor;
-        END IF;
-
-    EXCEPTION WHEN SQLSTATE 'FVS01' THEN
-        -- ── IN-SCAN KILL SWITCH fired inside FETCH ───────────────────────────
-        -- The sub-transaction rollback has already closed the cursor and
-        -- undone the SET LOCALs above; rows emitted so far are kept.
-        v_bailed_out := TRUE;
-        v_reroute    := 'budget_in_scan';
-    END;
+        EXCEPTION WHEN SQLSTATE 'FVS01' THEN
+            -- ── IN-SCAN KILL SWITCH fired inside FETCH ───────────────────────────
+            -- The sub-transaction rollback has already closed the cursor and
+            -- undone the SET LOCALs above; rows emitted so far are kept.
+            v_bailed_out := TRUE;
+            v_reroute    := 'budget_in_scan';
+        END;
+    END IF;
 
     IF v_cursor_done AND v_fetched_total < p_k THEN
         v_reroute := 'exhausted';

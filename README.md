@@ -191,8 +191,14 @@ only the between-batch checkpoints — the ablation baseline.
    row until one passes the filter: with a negatively correlated filter a
    single FETCH reads 20K+ pages, so check (1) alone fires far too late.
 
+**Skipping HNSW (the "route" half).** A budget of `0` skips the index and runs
+the fallback directly. The budget bridge maps any predicted budget below
+`config.SKIP_HNSW_BELOW_PAGES` (≈ one HNSW descent, ~600 pages here) to `0`,
+since the index can't finish within it. So the model can trigger a skip just
+by predicting a small budget.
+
 Each fallback row reports `source` = `seqscan` or `prefilter` (the plan the
-planner actually chose) and `reroute` = `budget_in_scan`,
+planner actually chose) and `reroute` = `skip_hnsw`, `budget_in_scan`,
 `budget_between_batches` or `exhausted`.
 
 ### Phase 3 — Live FVS Engine
@@ -252,7 +258,7 @@ python phase1_oracle/planner_regret_viz.py
 -- Run one FVS search manually (k=10, budget=300 pages, batch=50)
 SELECT rank, id, distance, source, pages_at_fetch
 FROM fvs_search('[0.1, 0.2, ...]'::vector, 10, 300, 50);
--- args: vector, k, budget, batch, filter tag (NULL), in-scan guard (TRUE)
+-- args: vector, k, budget (0 = skip HNSW), batch, filter tag (NULL), in-scan guard (TRUE)
 
 -- Verify the fvs_search() cursor walks the HNSW index
 -- (expect "Index Scan using pathvqa_hnsw_idx")

@@ -218,7 +218,13 @@ class TestBudgetEstimator:
         est = BudgetEstimator()
         est.model = TinyModel()
         budget = est.predict_budget(unit_vec)
-        assert budget >= config.BUDGET_MIN_PAGES
+        assert budget == 0, "below one HNSW descent must map to 0 (skip HNSW)"
+
+    def test_clamp_budget_threshold(self):
+        from phase3_bailout.budget_bridge import clamp_budget
+        assert clamp_budget(config.SKIP_HNSW_BELOW_PAGES - 1) == 0
+        assert clamp_budget(config.SKIP_HNSW_BELOW_PAGES) == config.SKIP_HNSW_BELOW_PAGES
+        assert clamp_budget(10**9) == config.BUDGET_MAX_PAGES
 
     def test_mock_model_pkl_loadable(self, tmp_path, unit_vec):
         """Create the mock model, save it, reload it, and predict."""
@@ -231,7 +237,7 @@ class TestBudgetEstimator:
         bridge = GBDTBudgetBridge(model_path=str(pkl_path))
         budget = bridge.predict_budget(unit_vec)
         assert isinstance(budget, int)
-        assert config.BUDGET_MIN_PAGES <= budget <= config.BUDGET_MAX_PAGES
+        assert config.SKIP_HNSW_BELOW_PAGES <= budget <= config.BUDGET_MAX_PAGES
 
     def test_mock_model_deterministic(self, unit_vec):
         from phase3_bailout.budget_bridge import MockBudgetModel, GBDTBudgetBridge
@@ -623,3 +629,27 @@ class TestInScanGuard:
         rows_off, out_off = self._run(db_conn, workload_entry, guard=False)
         assert out_off["reroute_reason"] != "budget_in_scan"
         assert max(r["pages_at_fetch"] for r in rows_on) < max(r["pages_at_fetch"] for r in rows_off)
+
+
+@pytest.mark.requires_db
+class TestSkipHnswRoute:
+    def test_zero_budget_skips_hnsw(self, db_conn, workload_entry):
+        """Budget 0 → no HNSW rows, K correct fallback rows, reroute 'skip_hnsw',
+        and fewer pages than trying HNSW with a tiny budget."""
+        from utils.workload import vec_to_pg_literal, apply_hnsw_settings, summarize_reroute
+        import psycopg2.extras
+        lit, tag = vec_to_pg_literal(workload_entry["vec"]), workload_entry["tag"]
+        res = {}
+        for budget in (0, 1):
+            with db_conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                apply_hnsw_settings(cur)
+                cur.execute("SELECT id, source, pages_at_fetch, reroute FROM fvs_search(%s::vector, 10, %s, 2, %s)",
+                            (lit, budget, tag))
+                res[budget] = cur.fetchall()
+            db_conn.rollback()
+        rows = res[0]
+        out = summarize_reroute(rows)
+        assert len(rows) == 10 and len({r["id"] for r in rows}) == 10
+        assert out["hnsw_rows"] == 0
+        assert out["reroute_reason"] == "skip_hnsw" and not out["bailed_out"]
+        assert max(r["pages_at_fetch"] for r in rows) < max(r["pages_at_fetch"] for r in res[1])

@@ -130,6 +130,7 @@ def summarize_reroute(rows: list[dict]) -> dict:
 
     reroute_reason:
       'none'                    — every row came from HNSW
+      'skip_hnsw'               — budget 0: routed straight to the fallback
       'budget_in_scan'          — in-scan guard fired inside a FETCH
       'budget_between_batches'  — between-batch checkpoint fired
       'exhausted'               — HNSW cursor ran dry first (iterative scan

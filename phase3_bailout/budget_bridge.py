@@ -25,6 +25,9 @@ Output:
   int — maximum number of LOGICAL 8KB page reads (heap + indexes + TOAST,
         as counted by fvs_pages_read_by_backend()) the HNSW cursor may spend
         before fvs_search() hot-swaps to the fallback scan.
+        0 = skip HNSW entirely (route straight to the fallback). Any raw
+        prediction below config.SKIP_HNSW_BELOW_PAGES (one HNSW descent)
+        is mapped to 0, so predicting a tiny budget IS the skip signal.
 
 Feature vector = query-vector stats (9, below) + probe_features(context)
 (Pranay's selectivity / BFS features). Training rows come from Phase 1:
@@ -44,6 +47,14 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
+
+
+def clamp_budget(pred: float) -> int:
+    """Map a raw predicted budget onto what fvs_search() accepts (0 = skip HNSW)."""
+    pred = int(pred)
+    if pred < config.SKIP_HNSW_BELOW_PAGES:
+        return 0
+    return min(pred, config.BUDGET_MAX_PAGES)
 
 
 class GBDTBudgetBridge:
@@ -113,8 +124,10 @@ class GBDTBudgetBridge:
 
     def predict_budget(self, query_vec: np.ndarray, context: Optional[dict] = None) -> int:
         """
-        Returns the I/O budget (logical pages) for this query, clamped to
-        [config.BUDGET_MIN_PAGES, config.BUDGET_MAX_PAGES].
+        Returns the I/O budget (logical pages) for this query:
+          0                      → skip HNSW, run the fallback directly
+                                   (any prediction < config.SKIP_HNSW_BELOW_PAGES)
+          SKIP..BUDGET_MAX_PAGES → let HNSW spend up to this many pages
         """
         if self.model is None:
             return config.DEFAULT_IO_BUDGET_PAGES
@@ -122,7 +135,7 @@ class GBDTBudgetBridge:
         features = self.extract_features(query_vec, context)
         try:
             pred = self.model.predict(features)[0]
-            return max(config.BUDGET_MIN_PAGES, min(int(pred), config.BUDGET_MAX_PAGES))
+            return clamp_budget(pred)
         except Exception as e:
             print(f"  ⚠  GBDT prediction error: {e}. Using default.")
             return config.DEFAULT_IO_BUDGET_PAGES
@@ -134,11 +147,11 @@ class GBDTBudgetBridge:
 
 class MockBudgetModel:
     """
-    Realistic mock: returns a budget based on query vector norm + noise.
-    Used for integration testing before Pranay's model is ready.
-    
-    Mimics a GBDT that learned:
-    "High-norm queries need more pages; low-norm queries bail out earlier."
+    Plumbing mock: returns ~3,000-4,000 pages from the query-vector stats +
+    deterministic noise. It knows nothing about the filter, so its budgets
+    are NOT meaningful — it only exercises the bridge end to end before
+    Pranay's model is ready. (Range sits above an easy query's HNSW cost so
+    easy queries finish on the index.)
     """
     def predict(self, X: np.ndarray) -> np.ndarray:
         # X shape: (1, 9 + probe features)
@@ -146,8 +159,8 @@ class MockBudgetModel:
         spread = X[0, 2]          # std of components
         # Deterministic "noise" seeded by the features, so reruns are comparable
         seed = int(hashlib.sha1(np.round(X, 6).tobytes()).hexdigest()[:8], 16)
-        noise = np.random.default_rng(seed).uniform(-30, 30)
-        budget = int(200 + 150 * norm + 100 * spread + noise)
+        noise = np.random.default_rng(seed).uniform(-300, 300)
+        budget = int(2000 + 1500 * norm + 1000 * spread + noise)
         return np.array([budget])
 
 

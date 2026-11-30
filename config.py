@@ -84,14 +84,20 @@ PHASE2_HARDCODED_BUDGET_PAGES = 500   # 8KB pages = 4MB hard cap for testing
 # ─────────────────────────────────────────────
 #  PHASE 3 — BAILOUT & HOT-SWAP
 # ─────────────────────────────────────────────
-# Default I/O budget if Pranay's ML estimator is unavailable
-DEFAULT_IO_BUDGET_PAGES = 300
+# Default I/O budget if Pranay's ML estimator is unavailable. Above an easy
+# query's HNSW cost (~600-1,000 pages on the 50K clustered set) so easy
+# queries finish on the index; the old 300 bailed out of every query.
+DEFAULT_IO_BUDGET_PAGES = 3000
 
-# Sanity clamp applied to every predicted budget (logical 8KB page reads).
-# The old hardcoded cap of 2000 was below the cost of a single unfiltered
-# HNSW descent (~2.2K pages on 50K rows), so it could never allow a query
-# to finish on the index. Agree the real range with Pranay.
-BUDGET_MIN_PAGES = 50
+# Routing threshold (logical 8KB pages). A predicted budget below the cost of
+# one minimal HNSW descent can never be met by the index — trying it only
+# adds the descent to the fallback's cost — so the bridge turns it into 0,
+# which makes fvs_search() skip HNSW and run the fallback directly
+# (reroute = 'skip_hnsw'). ~614 pages measured on the 50K clustered set;
+# rescale when the dataset changes.
+SKIP_HNSW_BELOW_PAGES = 600
+
+# Upper clamp on any predicted budget.
 BUDGET_MAX_PAGES = 500_000
 
 # ─────────────────────────────────────────────
