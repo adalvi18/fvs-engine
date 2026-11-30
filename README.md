@@ -185,12 +185,14 @@ only the between-batch checkpoints — the ablation baseline.
 
 1. **Between batches** — after every `--batch` rows, `fvs_search()` reads the
    backend's page counter and bails out if over budget.
-2. **Inside the scan** — `fvs_scan_guard()` sits in the cursor's `WHERE`
-   clause and runs on *every* candidate tuple pgvector produces (including
-   ones the filter rejects). Over budget, it raises `FVS01`; `fvs_search()`
-   catches it and hot-swaps. This is needed because pgvector can't return a
-   row until one passes the filter: with a negatively correlated filter a
-   single FETCH reads 20K+ pages, so check (1) alone fires far too late.
+2. **Inside the scan** — `fvs_guard_filter()` is the cursor's whole `WHERE`
+   clause: a budget check, then the tag filter. It runs on *every* candidate
+   tuple pgvector produces (including ones the filter rejects). Over budget,
+   it raises `FVS01`; `fvs_search()` catches it and hot-swaps. This is needed
+   because pgvector can't return a row until one passes the filter: with a
+   negatively correlated filter a single FETCH reads 20K+ pages, so check (1)
+   alone fires far too late. It's a plain SQL expression that the planner
+   inlines, so it costs ~3% on a heavy scan and ~0.05 ms on an easy one.
 
 **Skipping HNSW (the "route" half).** A budget of `0` skips the index and runs
 the fallback directly. The budget bridge maps any predicted budget below
@@ -280,7 +282,7 @@ FROM fvs_search('[0.1, 0.2, ...]'::vector, 10, 300, 50);
 -- (expect "Index Scan using pathvqa_hnsw_idx")
 SELECT * FROM fvs_cursor_plan('[0.1, 0.2, ...]'::vector);
 
--- Show the guarded cursor plan (fvs_scan_guard must come first in Filter:)
+-- Show the guarded cursor plan (Filter: one inlined CASE, budget test before fvs_tags)
 SELECT * FROM fvs_cursor_plan('[0.1, 0.2, ...]'::vector, 17, TRUE);
 
 -- Pages read by THIS session for pathvqa + indexes + TOAST (take deltas)

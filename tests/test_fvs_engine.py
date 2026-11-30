@@ -574,7 +574,7 @@ class TestFilteredSearch:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  IN-SCAN BUDGET GUARD (fvs_scan_guard)
+#  IN-SCAN BUDGET GUARD (fvs_guard_filter)
 # ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.requires_db
@@ -604,7 +604,9 @@ class TestInScanGuard:
             plan = "\n".join(r[0] for r in cur.fetchall())
         db_conn.rollback()
         filt = next(l for l in plan.splitlines() if "Filter:" in l)
-        assert filt.index("fvs_scan_guard") < filt.index("fvs_tags"), plan
+        # Inlined (no per-tuple function call) and budget test before the tag test
+        assert "fvs_guard_filter" not in filt, "guard was not inlined:\n" + plan
+        assert filt.index("pg_stat_get_xact_blocks_fetched") < filt.index("fvs_tags"), plan
 
     def test_guard_fires_inside_scan(self, db_conn, workload_entry):
         rows, out = self._run(db_conn, workload_entry, guard=True)

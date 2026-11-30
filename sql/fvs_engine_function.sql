@@ -79,40 +79,100 @@ AS $$
     ) r;
 $$;
 
--- ── In-scan budget guard (raises FVS01 when the budget is exceeded) ──────────
+-- ── Fast page counter over a resolved OID list ──────────────────────────────
+-- Same counters as fvs_pages_read_by_backend(), without its catalog joins:
+-- resolve the OIDs once per query (fvs_budget_rel_oids), then call this per
+-- row. ~1 µs instead of ~30 µs.
+CREATE OR REPLACE FUNCTION fvs_pages_for(p_oids OID[])
+RETURNS BIGINT
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+    o OID;
+    n BIGINT := 0;
+BEGIN
+    FOREACH o IN ARRAY p_oids LOOP
+        n := n + pg_stat_get_xact_blocks_fetched(o);
+    END LOOP;
+    RETURN n;
+END;
+$$;
+
+-- ── Helper: the 4 relations an HNSW index scan reads ─────────────────────────
+-- {heap, HNSW index, TOAST heap, TOAST index}; 0 where absent (counter = 0).
+CREATE OR REPLACE FUNCTION fvs_scan_rel_oids(p_relname   TEXT DEFAULT 'pathvqa',
+                                             p_indexname TEXT DEFAULT 'pathvqa_hnsw_idx')
+RETURNS OID[]
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT ARRAY[
+        c.oid,
+        COALESCE(to_regclass(p_indexname)::OID, 0),
+        c.reltoastrelid,
+        COALESCE((SELECT i.indexrelid FROM pg_index i
+                  WHERE c.reltoastrelid <> 0 AND i.indrelid = c.reltoastrelid LIMIT 1), 0)
+    ]::OID[]
+    FROM pg_class c WHERE c.oid = to_regclass(p_relname);
+$$;
+
+-- ── In-scan budget guard ─────────────────────────────────────────────────────
 -- WHY THIS EXISTS: fvs_search() checks the budget between FETCHes, but
 -- pgvector cannot return a row until one passes the filter. With a
 -- negatively correlated filter the graph search can read 20K+ pages inside
 -- a SINGLE FETCH, long before control returns to the PL/pgSQL loop.
 --
 -- PostgreSQL evaluates a scan's WHERE clause on EVERY tuple the index
--- produces, including the ones that fail the filter. Putting this guard in
--- the cursor's WHERE clause therefore runs a budget check per candidate
--- tuple, inside the index scan. COST 0.0001 makes the planner evaluate it
--- BEFORE the (costlier) filter predicate, so it runs even on rows the filter
--- rejects. When the budget is exceeded it raises SQLSTATE FVS01, which aborts
--- the scan; fvs_search() catches it and hot-swaps to the fallback.
+-- produces, including the ones the filter rejects. fvs_guard_filter() IS the
+-- cursor's whole WHERE clause: it first checks the page budget, then applies
+-- the tag filter. Folding both into one expression guarantees the budget
+-- check runs first on every candidate tuple, whatever order the planner
+-- would give separate predicates.
+--
+-- It is a single-SELECT SQL function with no FROM, so the planner INLINES it
+-- into the scan: per tuple that costs four built-in counter reads and an
+-- array test, with no function-call or SPI overhead. (An earlier PL/pgSQL
+-- version ran a query per tuple, adding ~8 ms to scans that visit thousands
+-- of tuples.) Over budget, it calls fvs_budget_exceeded(), which raises
+-- SQLSTATE FVS01; fvs_search() catches that and hot-swaps.
 --
 -- Residual overshoot: pgvector reads part of the graph (the initial
 -- ef_search descent) before it yields the first candidate, so the guard
 -- first fires a few hundred pages past the budget.
-CREATE OR REPLACE FUNCTION fvs_scan_guard(p_oids OID[], p_start BIGINT, p_budget INT)
+DROP FUNCTION IF EXISTS fvs_scan_guard(OID[], BIGINT, INT);
+
+CREATE OR REPLACE FUNCTION fvs_budget_exceeded(p_budget INT)
 RETURNS BOOLEAN
 LANGUAGE plpgsql
 VOLATILE
-COST 0.0001
 AS $$
-DECLARE
-    v_pages BIGINT;
 BEGIN
-    SELECT COALESCE(SUM(pg_stat_get_xact_blocks_fetched(o)), 0)
-      INTO v_pages FROM unnest(p_oids) o;
-    IF v_pages - p_start > p_budget THEN
-        RAISE EXCEPTION 'fvs_search: I/O budget of % pages exceeded inside the index scan', p_budget
-            USING ERRCODE = 'FVS01';
-    END IF;
-    RETURN TRUE;
+    RAISE EXCEPTION 'fvs_search: I/O budget of % pages exceeded inside the index scan', p_budget
+        USING ERRCODE = 'FVS01';
 END;
+$$;
+
+-- p_scan = fvs_scan_rel_oids(); p_start = sum of their counters at cursor
+-- open; p_tag NULL = unfiltered.
+CREATE OR REPLACE FUNCTION fvs_guard_filter(p_scan   OID[],
+                                            p_start  BIGINT,
+                                            p_budget INT,
+                                            p_tags   INT[],
+                                            p_tag    INT)
+RETURNS BOOLEAN
+LANGUAGE sql
+VOLATILE
+AS $$
+    SELECT CASE
+        WHEN pg_stat_get_xact_blocks_fetched(p_scan[1])
+           + pg_stat_get_xact_blocks_fetched(p_scan[2])
+           + pg_stat_get_xact_blocks_fetched(p_scan[3])
+           + pg_stat_get_xact_blocks_fetched(p_scan[4])
+           - p_start > p_budget
+        THEN fvs_budget_exceeded(p_budget)
+        ELSE (p_tag IS NULL OR p_tags @> ARRAY[p_tag])
+    END
 $$;
 
 -- ── Helper: count table-specific buffer pages in pool ─────────────────────────
@@ -138,9 +198,10 @@ DROP FUNCTION IF EXISTS fvs_search(vector, INT, INT, INT, INT);
 
 -- ── Helper: the exact SQL the HNSW cursor runs ───────────────────────────────
 -- Parameters of the returned SQL:
---   $1 = query vector, $2 = filter tag (INT; ignored when not p_filtered),
---   $3 = budget relation OIDs, $4 = page counter at start, $5 = budget
---        ($3–$5 only used when p_guarded).
+--   $1 = query vector, $2 = filter tag (INT, NULL = unfiltered),
+--   $3 = fvs_scan_rel_oids(), $4 = their page counters at start, $5 = budget
+--        ($3–$5 only used when p_guarded; the guarded WHERE also applies
+--        the tag filter, see fvs_guard_filter()).
 -- Callers always pass all five via USING (types come from the USING list,
 -- so variants that don't reference some of them are fine).
 -- Single source of truth shared by fvs_search() and fvs_cursor_plan().
@@ -160,8 +221,11 @@ AS $$
             (pv.embedding <=> $1)::FLOAT AS distance
         FROM pathvqa pv
         WHERE TRUE $q$
-    || CASE WHEN p_guarded  THEN ' AND fvs_scan_guard($3, $4, $5) ' ELSE '' END
-    || CASE WHEN p_filtered THEN ' AND pv.fvs_tags @> ARRAY[$2::INT] ' ELSE '' END
+    || CASE WHEN p_guarded
+            THEN ' AND fvs_guard_filter($3, $4, $5, pv.fvs_tags, $2::INT) '
+            WHEN p_filtered
+            THEN ' AND pv.fvs_tags @> ARRAY[$2::INT] '
+            ELSE '' END
     || ' ORDER BY pv.embedding <=> $1 ';
 $$;
 
@@ -171,7 +235,8 @@ $$;
 --   SELECT * FROM fvs_cursor_plan('[...]'::vector, 17);          -- workload tag 17
 --   SELECT * FROM fvs_cursor_plan('[...]'::vector, 17, TRUE);    -- + in-scan guard
 -- Expect "Index Scan using pathvqa_hnsw_idx on pathvqa pv"; with the guard,
--- the Filter line should list fvs_scan_guard(...) FIRST.
+-- the Filter line is one inlined CASE: the pg_stat_get_xact_blocks_fetched
+-- budget test first, the fvs_tags test in its ELSE branch.
 -- Runs inside the caller's transaction; SET LOCAL lasts until it ends.
 DROP FUNCTION IF EXISTS fvs_cursor_plan(vector, INT);
 CREATE OR REPLACE FUNCTION fvs_cursor_plan(p_query_vec  vector,
@@ -187,7 +252,7 @@ BEGIN
     SET LOCAL enable_indexscan  = ON;
     SET LOCAL enable_bitmapscan = OFF;
     FOR v_line IN EXECUTE 'EXPLAIN ' || fvs_cursor_sql(p_filter_tag IS NOT NULL, p_guarded)
-        USING p_query_vec, p_filter_tag, fvs_budget_rel_oids('pathvqa'), 0::BIGINT, 2147483647
+        USING p_query_vec, p_filter_tag, fvs_scan_rel_oids(), 0::BIGINT, 2147483647
     LOOP
         RETURN NEXT v_line;
     END LOOP;
@@ -212,7 +277,7 @@ $$;
 --                            fvs_tags @> ARRAY[p_filter_tag] qualify (NULL =
 --                            unfiltered). See phase1_oracle/generate_workload.py.
 --   p_scan_guard  BOOLEAN  — TRUE (default): also enforce the budget INSIDE
---                            the index scan via fvs_scan_guard(). FALSE: only
+--                            the index scan via fvs_guard_filter(). FALSE: only
 --                            between-batch checkpoints (ablation baseline).
 --
 -- HNSW session settings (hnsw.ef_search, hnsw.iterative_scan,
@@ -307,7 +372,10 @@ DECLARE
 
     -- I/O telemetry
     v_oids              OID[];      -- relations counted toward the budget
-    v_pages_start       INT;        -- backend page counter at function entry
+    v_scan_oids         OID[];      -- the 4 an HNSW scan reads (in-scan guard)
+    v_other_idx         OID[];      -- every other index (GIN tags, btrees)
+    v_other_before      BIGINT;     -- their counters before the fallback
+    v_pages_start       BIGINT;     -- backend page counter at function entry
     v_pages_cumulative  INT     := 0;
 
     -- Control flags
@@ -317,8 +385,7 @@ DECLARE
 
     -- Fallback
     v_fb_sql            TEXT;
-    v_fb_source         TEXT    := 'seqscan';
-    v_line              TEXT;
+    v_fb_source         TEXT;
     v_seqscan_rec       RECORD;
 BEGIN
 
@@ -334,7 +401,10 @@ BEGIN
     END IF;
 
     v_oids        := fvs_budget_rel_oids('pathvqa');
-    v_pages_start := fvs_pages_read_by_backend();
+    v_scan_oids   := fvs_scan_rel_oids('pathvqa', 'pathvqa_hnsw_idx');
+    SELECT COALESCE(array_agg(o), '{}') INTO v_other_idx
+      FROM unnest(v_oids) o WHERE o <> ALL (v_scan_oids);
+    v_pages_start := fvs_pages_for(v_oids);
 
     -- ── ROUTE: skip HNSW entirely? ──────────────────────────────────────────
     -- A budget <= 0 means the budget model / probe predicts the index will
@@ -353,7 +423,7 @@ BEGIN
         -- ── HNSW PHASE (sub-transaction so the in-scan guard can abort it) ───────
         BEGIN
             OPEN v_cursor FOR EXECUTE fvs_cursor_sql(p_filter_tag IS NOT NULL, COALESCE(p_scan_guard, FALSE))
-                USING p_query_vec, p_filter_tag, v_oids, v_pages_start::BIGINT, p_io_budget;
+                USING p_query_vec, p_filter_tag, v_scan_oids, fvs_pages_for(v_scan_oids), p_io_budget;
 
             -- ── OUTER LOOP: repeats per batch ────────────────────────────────────
             WHILE v_fetched_total < p_k
@@ -384,7 +454,7 @@ BEGIN
                     category       := v_rec.category;
                     distance       := v_rec.distance;
                     source         := 'hnsw';
-                    pages_at_fetch := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
+                    pages_at_fetch := GREATEST(fvs_pages_for(v_oids) - v_pages_start, 0)::INT;
                     reroute        := NULL;   -- outcome not known yet
                     RETURN NEXT;
 
@@ -395,7 +465,7 @@ BEGIN
                 END LOOP;
 
                 -- ── BETWEEN-BATCH KILL SWITCH ────────────────────────────────────
-                v_pages_cumulative := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
+                v_pages_cumulative := GREATEST(fvs_pages_for(v_oids) - v_pages_start, 0)::INT;
                 IF v_pages_cumulative >= p_io_budget AND NOT v_cursor_done
                    AND v_fetched_total < p_k THEN
                     v_bailed_out := TRUE;
@@ -454,13 +524,11 @@ BEGIN
                 ELSE format(' AND pv.fvs_tags @> ARRAY[%s]::INT[] ', p_filter_tag) END
         || ' ORDER BY pv.embedding <=> $1 LIMIT $3 ';
 
-        -- Label rows with the plan the planner actually chose (planning only;
-        -- EXPLAIN without ANALYZE reads no table pages).
-        FOR v_line IN EXECUTE 'EXPLAIN ' || v_fb_sql USING p_query_vec, v_seen_ids, v_remaining LOOP
-            IF v_line LIKE '%Bitmap Heap Scan%' THEN
-                v_fb_source := 'prefilter';
-            END IF;
-        END LOOP;
+        -- Label rows with the plan that actually ran, read from the page
+        -- counters (no second planning pass): if any non-HNSW index (the GIN
+        -- tag index) was read, it was the bitmap pre-filter. Both plans sort
+        -- before returning the first row, so the scan is complete by then.
+        v_other_before := fvs_pages_for(v_other_idx);
 
         FOR v_seqscan_rec IN EXECUTE v_fb_sql USING p_query_vec, v_seen_ids, v_remaining
         LOOP
@@ -471,9 +539,13 @@ BEGIN
             answer         := v_seqscan_rec.answer;
             category       := v_seqscan_rec.category;
             distance       := v_seqscan_rec.distance;
+            IF v_fb_source IS NULL THEN
+                v_fb_source := CASE WHEN fvs_pages_for(v_other_idx) > v_other_before
+                                    THEN 'prefilter' ELSE 'seqscan' END;
+            END IF;
             source         := v_fb_source;
             -- Includes the fallback scan's own reads, so total I/O is honest
-            pages_at_fetch := GREATEST(fvs_pages_read_by_backend() - v_pages_start, 0);
+            pages_at_fetch := GREATEST(fvs_pages_for(v_oids) - v_pages_start, 0)::INT;
             reroute        := v_reroute;
             RETURN NEXT;
             v_rank := v_rank + 1;
@@ -488,7 +560,7 @@ $$;
 -- GRANT EXECUTE ON FUNCTION fvs_search(vector, INT, INT, INT, INT, BOOLEAN) TO your_app_user;
 
 \echo '✓ fvs_search() deployed — cursor loop + between-batch & in-scan kill switches + fallback.'
-\echo '✓ fvs_scan_guard() / fvs_budget_rel_oids() deployed (in-scan budget guard).'
+\echo '✓ fvs_guard_filter() / fvs_pages_for() / fvs_scan_rel_oids() deployed (in-scan budget guard).'
 \echo '✓ fvs_pages_read_by_backend() deployed (backend xact I/O counters).'
 \echo '✓ fvs_table_pages_in_buffer() deployed (cache-residency diagnostic).'
 \echo '✓ fvs_cursor_sql() / fvs_cursor_plan() deployed (plan verification).'
