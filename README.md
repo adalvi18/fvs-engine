@@ -184,8 +184,21 @@ choice. These are the alternatives a DBA could use instead of the engine:
 tuples, which caps thrashing but can return fewer than K rows) and
 `pgv_relaxed` (`hnsw.iterative_scan = relaxed_order`).
 
-**Output:** `results/phase1_oracle_baseline.csv`  
-**Key metric:** Planner Regret = latency(force_index) − latency(force_seqscan)
+**Output:** `results/phase1_oracle_baseline.csv`
+
+**Planner Regret** is reported two ways:
+
+| Definition | Formula | What it measures |
+|---|---|---|
+| Pitch (original) | forced index − forced seqscan | How much worse the index is than a full scan. Compares two *forced* plans, so it shows "regret" even where PostgreSQL never picks the index |
+| **vs best plan** | PostgreSQL's choice − cheapest of {index, seqscan, pre-filter} | What PostgreSQL loses by choosing wrong. 0 = it picked the best plan |
+
+On the current workload, regret vs the best plan is 0 in most cells. It is
+concentrated where PostgreSQL misjudges the filter: two-tag 1% negative
+(25,883 pages per query) and none (2,243), and single-tag 1% positive (1,323).
+In total that's 1.47M pages, 57% of what PostgreSQL reads. Phase 4 reports the
+same "regret vs best plan" for every approach. For the pgvector caps, read it
+together with recall: returning fewer rows is cheaper than any complete plan.
 
 ### Phase 2 — Cursor Sandbox
 

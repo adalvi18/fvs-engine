@@ -121,6 +121,7 @@ LATENCY_SOURCE = ""
 
 CELL = ["kind", "selectivity", "correlation"]
 COLS = ["tag", "approach"] + CELL + ["latency_ms", "pages_read", "recall_at_k"]
+# (+ best_plan_pages, regret_pages added in load_all)
 
 
 def load_all() -> pd.DataFrame:
@@ -175,6 +176,13 @@ def load_all() -> pd.DataFrame:
         print(f"  ⚠  results/timing_runs.csv missing: latencies are {LATENCY_SOURCE}")
     print(f"  → Latency source: {LATENCY_SOURCE}")
 
+    # Per-query best plan (cheapest of forced index / seqscan / pre-filter):
+    # every approach's "regret" = its pages minus this.
+    plans = o[o["mode"].isin(["force_index", "force_seqscan", "force_prefilter"])]
+    best_pages = plans.groupby("tag")["pages_read"].min().rename("best_plan_pages")
+    df = df.merge(best_pages, on="tag", how="left")
+    df["regret_pages"] = (df["pages_read"] - df["best_plan_pages"]).clip(lower=0)
+
     # Compare only queries that every approach ran
     n_approaches = df["approach"].nunique()
     full = df.groupby("tag")["approach"].nunique()
@@ -213,8 +221,11 @@ def summarize(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         mean_latency_ms=("latency_ms", "mean"),
         p95_latency_ms=("latency_ms", lambda x: x.quantile(0.95)),
         recall=("recall_at_k", "mean"),
+        regret_pages=("regret_pages", "sum"),
+        mean_regret_pages=("regret_pages", "mean"),
     )
     ref = s.loc["planner"]
+    s["regret_vs_planner_%"] = (s["regret_pages"] / ref["regret_pages"] - 1) * 100
     s["pages_vs_planner_%"] = (s["total_pages"] / ref["total_pages"] - 1) * 100
     s["latency_vs_planner_%"] = (s["mean_latency_ms"] / ref["mean_latency_ms"] - 1) * 100
     s = s.sort_values("total_pages")
@@ -222,7 +233,7 @@ def summarize(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     c = (df.groupby(["approach"] + CELL)
            .agg(mean_pages=("pages_read", "mean"), mean_latency_ms=("latency_ms", "mean"),
-                recall=("recall_at_k", "mean"))
+                recall=("recall_at_k", "mean"), mean_regret_pages=("regret_pages", "mean"))
            .reset_index())
     return s.round(2), c.round(3)
 
@@ -238,6 +249,7 @@ def print_tables(summary, by_cell, df):
     print(f"\n{'='*90}\n  PHASE 4 — all approaches vs stock PostgreSQL (planner)\n{'='*90}")
     t = pd.DataFrame({
         "total pages":      summary["total_pages"].map("{:,.0f}".format),
+        "regret pages":     summary["regret_pages"].map("{:,.0f}".format),
         "pages vs planner": summary["pages_vs_planner_%"].map("{:+.1f}%".format),
         "mean ms":          summary["mean_latency_ms"].map("{:.2f}".format),
         "ms vs planner":    summary["latency_vs_planner_%"].map("{:+.1f}%".format),
@@ -252,6 +264,15 @@ def print_tables(summary, by_cell, df):
            [keys].reindex(cell_order(df)))
     piv.index = [cell_label(c, " ") for c in piv.index]
     piv.columns = [label(k) for k in piv.columns]
+    rp = (by_cell[by_cell["approach"].isin(keys)]
+          .pivot_table(index=CELL, columns="approach", values="mean_regret_pages")
+          [keys].reindex(cell_order(df)))
+    rp.index = [cell_label(c, " ") for c in rp.index]
+    rp.columns = [label(k) for k in rp.columns]
+    print("\n  Regret vs the best plan, mean pages per query, by cell")
+    print("  (pages read − cheapest of index / seqscan / pre-filter; the planner column is Planner Regret)")
+    print(fmt(rp.round(0)))
+
     print(f"\n  Mean pages read per query, by cell")
     print(fmt(piv.round(0)))
     print(f"\n  Latency: {LATENCY_SOURCE}. Paired CIs: results/timing_summary.csv")

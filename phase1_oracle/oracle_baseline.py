@@ -125,6 +125,32 @@ PGVECTOR_MODES = {
 }
 
 
+def planner_regret_vs_best(df) -> "pd.DataFrame | None":
+    """
+    Per query: what PostgreSQL's own choice (mode 'normal') cost in pages,
+    minus the cheapest of the three plans it could have picked (forced HNSW
+    index, forced seqscan, forced pre-filter). 0 = it chose the best plan.
+
+    This is the regret of the planner's DECISION. The pitch's definition
+    (forced index − forced seqscan) compares two forced plans, so it shows
+    "regret" even where PostgreSQL never picks the index.
+    Note: the index can miss results (recall < 1) while the other two are exact.
+    """
+    import pandas as pd
+    plans = ["force_index", "force_seqscan", "force_prefilter"]
+    if "tag" not in df or df["tag"].isna().all() or not set(plans + ["normal"]) <= set(df["mode"]):
+        return None
+    piv = df.pivot_table(index=["tag", "kind", "selectivity", "correlation"], columns="mode",
+                         values="pages_read", aggfunc="mean")
+    out = pd.DataFrame({
+        "planner_pages": piv["normal"],
+        "best_pages":    piv[plans].min(axis=1),
+        "best_plan":     piv[plans].idxmin(axis=1),
+    })
+    out["regret_pages"] = (out["planner_pages"] - out["best_pages"]).clip(lower=0)
+    return out.reset_index()
+
+
 def get_pages_in_buffer(cur, table_name: str = config.TABLE_NAME) -> int:
     """
     Count how many 8KB pages of `table_name` are currently loaded in
@@ -504,8 +530,24 @@ def run_oracle_baseline(num_queries: int, k: int, output_csv: str, inject_nc: bo
         })
         if ("pages_read", "force_prefilter") in cell.columns:
             out["prefilter_pages"] = cell[("pages_read", "force_prefilter")]
-        print(f"\n  {Fore.YELLOW}★ PLANNER REGRET BY KIND × SELECTIVITY × CORRELATION{Style.RESET_ALL}")
+        print(f"\n  {Fore.YELLOW}★ PLANNER REGRET (pitch definition: forced index − forced seqscan)"
+              f"{Style.RESET_ALL}")
         print(tabulate(out.round(1), headers="keys", tablefmt="github"))
+
+    # ── Planner Regret vs the best plan (PostgreSQL's actual choice) ─────────
+    reg = planner_regret_vs_best(df)
+    if reg is not None:
+        cell = reg.groupby(["kind", "selectivity", "correlation"]).agg(
+            planner_pages=("planner_pages", "mean"),
+            best_pages=("best_pages", "mean"),
+            regret_pages=("regret_pages", "mean"),
+            queries_with_regret=("regret_pages", lambda r: f"{(r > 0.05 * reg.loc[r.index, 'best_pages']).mean():.0%}"),
+        )
+        print(f"\n  {Fore.YELLOW}★ PLANNER REGRET vs BEST PLAN "
+              f"(PostgreSQL's choice − cheapest of index / seqscan / pre-filter, pages){Style.RESET_ALL}")
+        print(tabulate(cell.round(1), headers="keys", tablefmt="github"))
+        print(f"    Total over all queries: {reg['regret_pages'].sum():,.0f} pages "
+              f"({reg['regret_pages'].sum() / reg['planner_pages'].sum():.0%} of what PostgreSQL read)")
 
     print(f"\n  ✓ Raw results saved to: {out_path}\n")
     return df
