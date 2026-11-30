@@ -305,6 +305,42 @@ CIs), `results/timing_by_cell.csv`, `results/phase4_summary.csv`,
 
 ---
 
+### Phase 4' — Sensitivity Checks
+
+```bash
+python phase4_benchmark/sensitivity.py              # ~6 min; restores the default workload at the end
+python phase4_benchmark/sensitivity.py --plots-only
+```
+
+Varies one setting at a time on the two-tag queries:
+- tag frequency: 20, 30 and 40%
+- overlap: 0.5, 1, 2 and 5%
+- K: 10 and 50
+- random seed: 42 and 7
+- index rebuild: three builds with the same settings
+
+Measures pages and recall per approach. The rebuild check exists because
+pgvector's HNSW build is random: per-query pages vary between builds, so it
+gives the noise floor.
+
+**Output:** `results/sensitivity_runs.csv`, `results/sensitivity_summary.csv`,
+`results/plots/fig7_sensitivity.png`.
+
+**Findings (two-tag, negative correlation):**
+- **Stable:** tag frequency, K, seed and rebuild all move cell means by under
+  1–2%, except where noted. The engine beats PostgreSQL throughout, at full
+  recall, while the 2K pgvector cap keeps recall at 0.03–0.14.
+- **Overlap is the limit:** as the filter gets less selective, the index
+  thrashes less. At 5% overlap PostgreSQL reads 10.4K pages. The engine with a
+  perfect *budget* reads 15.2K, because try-then-switch costs up to 2× the best
+  plan. Only perfect *routing* (9.3K) still wins. A budget alone helps when
+  thrashing is severe (≤ 2% overlap here); beyond that, you need routing.
+- **Physical row order matters:** the generator now rewrites the table sorted
+  by id (`CLUSTER`), so layouts are reproducible. Switching to that layout
+  moved easy-cell page counts by up to +50% and cut the PostgreSQL-estimated
+  budget's overall gain from −10.6% to −2.0% pages. That no-ML budget is
+  brittle near its threshold.
+
 ## Diagnostic Tools
 
 ### Live Buffer Monitor (run in separate terminal)

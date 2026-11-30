@@ -116,7 +116,9 @@ def sample_matching_rows(rng, order: np.ndarray, dist_sorted: np.ndarray,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def generate(num_queries: int, selectivities: list[float], correlations: list[str],
-             seed: int, noise: float, conjunction: bool = True):
+             seed: int, noise: float, conjunction: bool = True,
+             conj_selectivity: float = config.WORKLOAD_CONJ_SELECTIVITY,
+             conj_tag_freq: float = config.WORKLOAD_CONJ_TAG_FREQ):
     rng = np.random.default_rng(seed)
     conn = psycopg2.connect(**config.DB_CONFIG)
     T, V, ID, F = config.TABLE_NAME, config.VECTOR_COLUMN, config.ID_COLUMN, config.FILTER_COLUMN
@@ -162,8 +164,8 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
     conj = []             # (query_id, vec, sel, corr, matching idx, only-a idx, only-b idx)
     if conjunction:
         rng2 = np.random.default_rng(seed + 1)
-        n_match = int(round(config.WORKLOAD_CONJ_SELECTIVITY * N))
-        n_broad = int(round(config.WORKLOAD_CONJ_TAG_FREQ * N))
+        n_match = int(round(conj_selectivity * N))
+        n_broad = int(round(conj_tag_freq * N))
         if 2 * (n_broad - n_match) > N - n_match:
             sys.exit("❌  WORKLOAD_CONJ_TAG_FREQ too high: the two broad tags can't be disjoint outside the match set")
         for qi in range(num_queries):
@@ -174,10 +176,10 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
                 rest = rng2.permutation(np.setdiff1d(np.arange(N), m))
                 only_a = rest[:n_broad - n_match]
                 only_b = rest[n_broad - n_match:2 * (n_broad - n_match)]
-                conj.append((qi, Q[qi], config.WORKLOAD_CONJ_SELECTIVITY, corr, m, only_a, only_b))
+                conj.append((qi, Q[qi], conj_selectivity, corr, m, only_a, only_b))
         print(f"  ✓ Sampled {len(conj):,} conjunction entries ({num_queries} queries × "
-              f"{len(correlations)} correlations; 2 tags × {config.WORKLOAD_CONJ_TAG_FREQ:.0%} rows each, "
-              f"overlap {config.WORKLOAD_CONJ_SELECTIVITY:.0%})")
+              f"{len(correlations)} correlations; 2 tags × {conj_tag_freq:.0%} rows each, "
+              f"overlap {conj_selectivity:.1%})")
 
     # ── Write fvs_workload, collect per-row tag lists ────────────────────────
     row_tags: list[list[int]] = [[] for _ in range(N)]
@@ -235,11 +237,14 @@ def generate(num_queries: int, selectivities: list[float], correlations: list[st
 
         # Rewriting every row leaves the old versions behind; plain VACUUM
         # marks them reusable but keeps the file size, so seqscan page counts
-        # would grow with every rerun. VACUUM FULL rewrites the table compactly
-        # (HNSW is already dropped, so it only rebuilds the small indexes).
+        # would grow with every rerun. CLUSTER rewrites the table compactly AND
+        # sorted by id, so the physical row order (which decides heap pages
+        # per query and the HNSW build order) is identical on every rerun with
+        # the same parameters. (HNSW is already dropped; only small indexes
+        # are rebuilt.)
         t0 = time.time()
-        cur.execute(f"VACUUM FULL {T}")
-        print(f"  ✓ Compacted {T} ({time.time() - t0:.1f}s)")
+        cur.execute(f"CLUSTER {T} USING {T}_pkey")
+        print(f"  ✓ Compacted {T}, rows in id order ({time.time() - t0:.1f}s)")
 
         t0 = time.time()
         cur.execute("SET maintenance_work_mem = '512MB'")
@@ -274,6 +279,10 @@ def main():
                    help="Query perturbation (relative norm of added noise)")
     p.add_argument("--no-conjunction", action="store_true",
                    help="Skip the hard-to-estimate two-tag (conjunction) entries")
+    p.add_argument("--conj-selectivity", type=float, default=config.WORKLOAD_CONJ_SELECTIVITY,
+                   help="Two-tag entries: fraction of rows matching both tags")
+    p.add_argument("--conj-tag-freq", type=float, default=config.WORKLOAD_CONJ_TAG_FREQ,
+                   help="Two-tag entries: fraction of rows carrying each tag")
     a = p.parse_args()
 
     print(f"\n{'=' * 60}\n  FVS ENGINE — Filtered Workload Generator\n{'=' * 60}")
@@ -284,6 +293,8 @@ def main():
         seed=a.seed,
         noise=a.noise,
         conjunction=not a.no_conjunction,
+        conj_selectivity=a.conj_selectivity,
+        conj_tag_freq=a.conj_tag_freq,
     )
     print("\n  ✓ Done. Next: oracle_baseline.py (runs the filtered workload)\n")
 
