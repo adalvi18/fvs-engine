@@ -228,6 +228,21 @@ budget model can achieve.
 
 ### Phase 4 — Full Benchmark + Paper Figures
 
+**Latency comes from the timing harness.** Phases 1 and 3 time each query
+once, in separate runs with different cache states, so their latencies can't
+be compared. Page counts are deterministic and fine. The harness runs every
+approach on each query under the same conditions: 1 warm-up, then 5 timed
+repetitions in a freshly shuffled order. It reports the per-query median,
+plus a paired comparison against stock PostgreSQL with a bootstrap 95% CI.
+This is warm-cache latency; cold-cache (disk) latency is not measured.
+
+```bash
+python phase4_benchmark/timing_harness.py                 # ~4 min: 450 queries x 5 reps
+python phase4_benchmark/timing_harness.py --analyse-only  # re-print from timing_runs.csv
+```
+
+Then:
+
 ```bash
 python phase4_benchmark/run_benchmark.py --plots-only          # from existing CSVs
 python phase4_benchmark/run_benchmark.py --full --queries 450  # rerun Phase 1 + all Phase 3 variants
@@ -236,7 +251,9 @@ python phase4_benchmark/run_benchmark.py --full --queries 450  # rerun Phase 1 +
 Compares every Phase 3 variant against **stock PostgreSQL** (the planner's own
 choice), plus forced-index and best-exact-plan baselines.
 
-**Output:** `results/phase4_summary.csv`, `results/phase4_by_cell.csv`, and
+**Output:** `results/timing_summary.csv` (paired latency vs the planner, with
+CIs), `results/timing_by_cell.csv`, `results/phase4_summary.csv`,
+`results/phase4_by_cell.csv`, and
 `results/plots/`:
 
 | Figure | Shows |

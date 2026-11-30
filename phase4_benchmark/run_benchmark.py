@@ -109,6 +109,8 @@ def save_fig(fig, name: str):
 #  DATA
 # ─────────────────────────────────────────────────────────────────────────────
 
+LATENCY_SOURCE = ""
+
 COLS = ["tag", "approach", "selectivity", "correlation", "latency_ms", "pages_read", "recall_at_k"]
 
 
@@ -141,6 +143,28 @@ def load_all() -> pd.DataFrame:
         frames.append(d[COLS])
         print(f"  ✓ Loaded {f.name}: {len(d)} queries")
     df = pd.concat(frames, ignore_index=True)
+
+    # Latency: use the timing harness (same conditions for every approach) when
+    # it has run. Phase 1/3 latencies are single runs taken in different
+    # passes with different cache states, so they aren't comparable.
+    global LATENCY_SOURCE
+    runs_path = RESULTS / "timing_runs.csv"
+    if runs_path.exists():
+        from phase4_benchmark.timing_harness import per_query
+        runs = pd.read_csv(runs_path)
+        t = per_query(runs)[["tag", "approach", "latency_ms"]].rename(columns={"latency_ms": "timed"})
+        df = df.merge(t, on=["tag", "approach"], how="left")
+        df["latency_ms"] = df["timed"]
+        df = df.drop(columns="timed")
+        LATENCY_SOURCE = (f"warm cache, median of {runs['rep'].nunique()} interleaved runs "
+                          f"(timing_harness.py)")
+        missing = sorted(df.loc[df["latency_ms"].isna(), "approach"].unique())
+        if missing:
+            print(f"  ⚠  No harness timings for {missing}; their latency is left blank")
+    else:
+        LATENCY_SOURCE = "single run per query (Phase 1/3) — NOT comparable; run timing_harness.py"
+        print(f"  ⚠  results/timing_runs.csv missing: latencies are {LATENCY_SOURCE}")
+    print(f"  → Latency source: {LATENCY_SOURCE}")
 
     # Compare only queries that every approach ran
     n_approaches = df["approach"].nunique()
@@ -211,6 +235,7 @@ def print_tables(summary, by_cell, df):
     piv.columns = [label(k) for k in piv.columns]
     print(f"\n  Mean pages read per query, by cell")
     print(fmt(piv.round(0)))
+    print(f"\n  Latency: {LATENCY_SOURCE}. Paired CIs: results/timing_summary.csv")
     print("\n  Engine variants named 'perfect …' / oracle_* are upper bounds (budgets taken from")
     print("  the measured Phase 1 costs), not learned results.\n")
 
@@ -256,14 +281,14 @@ def fig_totals(summary_raw):
     fig, axes = plt.subplots(1, 2, figsize=(11, 0.45 * len(s) + 1.2), sharey=True)
     for ax, col, title, unit in [
         (axes[0], "total_pages", "Total pages read (all queries)", "pages"),
-        (axes[1], "mean_latency_ms", "Mean latency per query", "ms"),
+        (axes[1], "mean_latency_ms", "Mean latency per query (warm cache)", "ms"),
     ]:
         ax.barh(y, s[col].values, color=colors, height=0.7, linewidth=0)
         ref = s.loc["planner", col]
         ax.axvline(ref, color=TEXT, linewidth=1, linestyle="--")
         ax.text(ref, len(s) - 0.4, " planner", color=TEXT, fontsize=8, va="bottom")
         for yi, v in zip(y, s[col].values):
-            txt = f"{v/1e6:.2f}M" if col == "total_pages" else f"{v:.1f} {unit}"
+            txt = f"{v/1e6:.2f}M" if col == "total_pages" else f"{v:.2f} {unit}"
             ax.text(v, yi, " " + txt, va="center", fontsize=7.5, color=TEXT)
         ax.set_title(title)
         ax.grid(axis="y", visible=False)
@@ -310,7 +335,7 @@ def fig_latency_cdf(df):
     ax.set_xscale("log")
     ax.set_xlabel("Query latency (ms, log)")
     ax.set_ylabel("Fraction of queries")
-    ax.set_title("Latency distribution")
+    ax.set_title("Latency distribution (warm cache, per-query median)")
     ax.legend(fontsize=8, loc="lower right")
     save_fig(fig, "fig4_latency_cdf.png")
 

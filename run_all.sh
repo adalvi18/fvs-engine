@@ -131,6 +131,10 @@ fi
 
 # ── Phase 4: Benchmark + plots ────────────────────────────────────────────────
 echo ""
+echo "▶ Phase 4: Fair latency timing (interleaved, 5 reps per query)..."
+python3 phase4_benchmark/timing_harness.py --queries "$QUERIES" --reps 5
+
+echo ""
 echo "▶ Phase 4: Generating benchmark plots..."
 python3 phase4_benchmark/run_benchmark.py --plots-only
 
