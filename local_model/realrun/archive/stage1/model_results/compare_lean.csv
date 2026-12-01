@@ -1,6 +1,0 @@
-approach,total_pages,pages_vs_planner_%,regret_pages,regret_removed_%,recall
-PostgreSQL (planner),868664,0.0,355540,0.0,0.933
-Engine + PostgreSQL estimate (no ML),772065,-11.12,259304,27.068,0.934
-Engine + perfect budget,759776,-12.535,247067,30.509,0.923
-Engine + perfect routing,512709,-40.977,0,100.0,0.924
-Engine + GBDT model (lean),531670,-38.795,18944,94.672,0.924

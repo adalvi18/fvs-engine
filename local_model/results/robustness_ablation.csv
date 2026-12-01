@@ -1,5 +1,0 @@
-features,n,planner_regret,model_regret,removed_%,pages_vs_planner_%,perfect_budget_vs_planner_%,perfect_route_vs_planner_%
-all features,600,1454686.0,6312.0,99.57,-55.71,-40.56,-55.95
-planner statistics only (no sample),600,1454686.0,137347.0,90.56,-50.67,-40.56,-55.95
-planner + sample selectivity (no locality),600,1454686.0,155259.0,89.33,-49.98,-40.56,-55.95
-sample locality only,600,1454686.0,28754.0,98.02,-54.85,-40.56,-55.95

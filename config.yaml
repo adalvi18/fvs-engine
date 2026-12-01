@@ -1,0 +1,68 @@
+# config.yaml - the single place for every setting. Scripts read this, nothing is
+# hard-coded elsewhere (except pgvector scan params in db/02_helpers.sql, keep in sync).
+
+db:
+  host: localhost
+  port: 5433                    # host 5432 is taken by a local postgresql16 service on this machine
+  dbname: vec
+  user: postgres
+  password: postgres
+
+data:
+  source: plip                  # plip = real PathVQA images embedded with PLIP, fake = synthetic test data
+  hf_dataset: flaviagiammarino/path-vqa
+  plip_model: vinid/plip
+  embed_batch_size: 64
+  dim: 512                      # must match vector(512) in db/00_schema.sql
+  n_fake_bases: 5000            # only used when source = fake
+  n_table: 100000               # rows in the table after the semi-synthetic scale-up
+  jitter_sigma: 0.2             # norm of the Gaussian noise added to a base vector (unit-norm vectors)
+  heldout_frac: 0.10            # fraction of base vectors kept out of the table, used only as queries
+  query_variants_per_group: 100 # jittered copies of each held-out base, used as query vectors
+  n_clusters: 200               # k-means clusters used to build the age buckets
+  seed: 42
+  artifacts_dir: data/artifacts
+
+workload:
+  k: 10
+  recall_target: 0.95
+  selectivities: [0.01, 0.10, 0.50]
+  correlations: [positive, negative]
+  local_neighbors: 100          # neighbors used to measure local selectivity
+  positive_ratio: 2.0           # positive: local_sel >= min(positive_ratio * s, positive_cap)
+  positive_cap: 0.90
+  negative_ratio: 0.5           # negative: local_sel <= negative_ratio * s
+  queries_per_setting:          # per (selectivity, correlation) pair
+    train: 400
+    val: 100
+    test: 100
+  split_fractions: {train: 0.6, val: 0.2, test: 0.2}   # split by query GROUP, never by row
+
+search:
+  hnsw_m: 16
+  ef_construction: 64
+  ef_search: 40
+  batch_size: 50
+  probe_rows: 50
+  trace_max_rows: 20000
+  repeats: 3                    # each timed run is repeated, we keep the median
+
+baselines:
+  native_post_ef_search: [40, 200]   # fixed-effort post-filter baselines (iterative scan off)
+
+estimator:
+  margin_grid: [1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0]   # budget margin; called "margin" (NOT alpha, LightGBM uses alpha)
+  cap_margin_grid: [1.0, 1.25, 1.5, 2.0, 3.0]            # margin on the predicted fetch cap
+  max_violation: 0.05           # calibration target: share of queries allowed below the recall target
+  calibration_objective: mean_ms # margin picks lowest mean_ms, p95_ms, or p99_ms -- see docs/RESULTS.md
+  cost_buckets: 4                # split each filter_max group into this many predicted-cost buckets
+  cost_buckets_rows: 1           # same, but for the rows unit specifically -- see docs/RESULTS.md
+                                  # (2026-11-30, in-scan guard): the rows label collapsed to near-
+                                  # constant once the cursor started filtering in-scan, so bucketing
+                                  # it splits noise into cells instead of pooling for a stable margin
+  quantile_tau: 0.9
+  lgbm:
+    n_estimators: 200
+    learning_rate: 0.05
+    num_leaves: 31
+    min_child_samples: 20

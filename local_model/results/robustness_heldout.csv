@@ -1,6 +1,0 @@
-held out,n,planner_regret,model_regret,removed_%,pages_vs_planner_%,perfect_budget_vs_planner_%,perfect_route_vs_planner_%
-two-tag filters (trained on single-tag only),150,1389602.0,1044331.0,24.85,-21.26,-73.14,-85.56
-negative correlation (never seen),200,1257803.0,551930.0,56.12,-35.65,-53.47,-63.53
-positive correlation (never seen),200,79646.0,128872.0,-61.81,23.55,-36.19,-38.1
-1% selectivity (trained on 10% + 50%),300,1454686.0,2157677.0,-48.33,36.58,-54.87,-75.69
-50% selectivity (trained on 1% + 10%),150,0.0,0.0,,0.0,0.0,0.0

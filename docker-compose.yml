@@ -1,0 +1,32 @@
+# Postgres 16 + pgvector. shared_buffers is deliberately SMALLER than the table + index
+# (about 200 MB each at 100k x 512 floats) so that page behaviour is visible.
+#
+#   docker compose up -d
+#   docker compose exec db psql -U postgres -d vec -c "SELECT extversion FROM pg_extension WHERE extname='vector'"
+#
+# Needs pgvector >= 0.8.0 (iterative scans). If the extversion printed is older,
+# pin a newer tag, e.g. image: pgvector/pgvector:0.8.1-pg16
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: vduo-db
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: vec
+    ports:
+      # host 5432 is taken by a local postgresql16 service on this machine, remapped to 5433.
+      # config.yaml db.port is set to 5433 to match.
+      - "5433:5432"
+    shm_size: "1gb"
+    command: >
+      postgres
+      -c shared_buffers=128MB
+      -c maintenance_work_mem=1GB
+      -c max_parallel_maintenance_workers=4
+      -c track_io_timing=on
+    volumes:
+      - vduo-pgdata:/var/lib/postgresql/data
+
+volumes:
+  vduo-pgdata:
