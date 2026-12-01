@@ -1,0 +1,5 @@
+policy,pages_vs_planner_%,regret_removed_%,recall,path_engine,path_exact,path_force_index
+engine,-54.687,97.708,0.968,1.0,0.0,0.0
+hybrid,-54.716,97.788,0.965,0.0,0.337,0.663
+oracle_direct,-55.954,100.0,0.968,0.0,0.0,0.665
+router,-54.716,97.788,0.965,0.0,0.337,0.663

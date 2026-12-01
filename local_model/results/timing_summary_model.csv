@@ -1,0 +1,6 @@
+approach,mean_ms,p95_ms,diff_vs_planner_ms,ci_lo,ci_hi,faster_share
+fvs:oracle_route,1.0966,3.8052,-1.492,-1.9137,-1.1086,0.2467
+fvs:oracle_budget,1.5538,4.0266,-1.0347,-1.4397,-0.6686,0.1867
+fvs:model,2.5312,5.4197,-0.0574,-0.4924,0.3599,0.0983
+planner,2.5886,15.4789,0.0,0.0,0.0,0.0
+fvs:planner_estimate,2.8651,11.9953,0.2765,-0.1614,0.7196,0.095

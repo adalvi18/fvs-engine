@@ -11,3 +11,10 @@ data/*.pkl
 
 # Generated plots (regenerate with phase4_benchmark/run_benchmark.py --plots-only)
 results/plots/
+
+# local_model: raw dataset (re-downloadable), regenerable binaries, env copies
+local_model/pathvqa_raw/
+local_model/**/*.npz
+local_model/**/*.npy
+local_model/**/*.pkl
+local_model/**/.env

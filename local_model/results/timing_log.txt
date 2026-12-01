@@ -1,0 +1,34 @@
+
+  Pages / regret / recall (600 entries):
+                                      total_pages  pages_vs_planner_%  regret_pages  regret_removed_%  recall
+approach                                                                                                     
+PostgreSQL (planner)                      2599769                0.00       1454686              0.00    0.95
+Engine + PostgreSQL estimate (no ML)      2547230               -2.02       1402493              3.59    0.98
+Engine + perfect budget                   1645858              -36.69        501173             65.55    0.97
+Engine + perfect routing                  1144685              -55.97             0            100.00    0.97
+Engine + GBDT model (model)               1181039              -54.57         35956             97.53    0.97
+
+  Hard cell (two-tag, 1%, negative):
+                            approach  pages_read  recall_at_k
+         Engine + GBDT model (model)     2002.48        1.000
+Engine + PostgreSQL estimate (no ML)     8085.24        1.000
+             Engine + perfect budget     4373.70        1.000
+            Engine + perfect routing     1997.48        1.000
+                PostgreSQL (planner)    27153.54        0.856
+
+  Probe cost: median 1.29 ms, max 5 pages
+    timing 100/600 (6s)
+    timing 200/600 (13s)
+    timing 300/600 (21s)
+    timing 400/600 (27s)
+    timing 500/600 (36s)
+    timing 600/600 (47s)
+
+  Warm-cache latency, paired vs planner (probe time included for the model):
+                      mean_ms  p95_ms  diff_vs_planner_ms  ci_lo  ci_hi  faster_share
+approach                                                                             
+fvs:oracle_route        1.097   3.805              -1.492 -1.914 -1.109         0.247
+fvs:oracle_budget       1.554   4.027              -1.035 -1.440 -0.669         0.187
+fvs:model               2.531   5.420              -0.057 -0.492  0.360         0.098
+planner                 2.589  15.479               0.000  0.000  0.000         0.000
+fvs:planner_estimate    2.865  11.995               0.277 -0.161  0.720         0.095
