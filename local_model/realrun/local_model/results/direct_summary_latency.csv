@@ -1,0 +1,7 @@
+policy,mean_ms,diff_vs_planner_ms,ci_lo,ci_hi
+oracle_direct,0.3573,-0.063,-0.0844,-0.0442
+planner,0.4203,0.0,0.0,0.0
+oracle_route_engine,0.4354,0.0152,-0.0062,0.0355
+router,0.4634,0.0431,0.0199,0.0654
+hybrid,0.4639,0.0436,0.0186,0.0647
+engine,0.5412,0.121,0.0976,0.1424

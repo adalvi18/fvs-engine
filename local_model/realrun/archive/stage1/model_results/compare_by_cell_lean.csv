@@ -1,0 +1,61 @@
+approach,kind,selectivity,correlation,pages_read,recall_at_k
+Engine + GBDT model (lean),conjunction,0.01,negative,1293.84,1.0
+Engine + GBDT model (lean),conjunction,0.01,none,1382.28,1.0
+Engine + GBDT model (lean),conjunction,0.01,positive,452.42,0.846
+Engine + GBDT model (lean),single,0.01,negative,1284.4,1.0
+Engine + GBDT model (lean),single,0.01,none,1322.58,1.0
+Engine + GBDT model (lean),single,0.01,positive,452.54,0.85
+Engine + GBDT model (lean),single,0.1,negative,1990.32,0.972
+Engine + GBDT model (lean),single,0.1,none,493.6,0.968
+Engine + GBDT model (lean),single,0.1,positive,446.62,0.784
+Engine + GBDT model (lean),single,0.5,negative,615.96,0.978
+Engine + GBDT model (lean),single,0.5,none,452.18,0.898
+Engine + GBDT model (lean),single,0.5,positive,446.66,0.786
+Engine + PostgreSQL estimate (no ML),conjunction,0.01,negative,5214.22,0.998
+Engine + PostgreSQL estimate (no ML),conjunction,0.01,none,1739.76,0.98
+Engine + PostgreSQL estimate (no ML),conjunction,0.01,positive,452.42,0.846
+Engine + PostgreSQL estimate (no ML),single,0.01,negative,1284.4,1.0
+Engine + PostgreSQL estimate (no ML),single,0.01,none,1297.04,1.0
+Engine + PostgreSQL estimate (no ML),single,0.01,positive,1241.76,1.0
+Engine + PostgreSQL estimate (no ML),single,0.1,negative,1756.68,0.972
+Engine + PostgreSQL estimate (no ML),single,0.1,none,493.6,0.968
+Engine + PostgreSQL estimate (no ML),single,0.1,positive,446.62,0.784
+Engine + PostgreSQL estimate (no ML),single,0.5,negative,615.96,0.978
+Engine + PostgreSQL estimate (no ML),single,0.5,none,452.18,0.898
+Engine + PostgreSQL estimate (no ML),single,0.5,positive,446.66,0.786
+Engine + perfect budget,conjunction,0.01,negative,2645.9,1.0
+Engine + perfect budget,conjunction,0.01,none,2266.84,0.998
+Engine + perfect budget,conjunction,0.01,positive,452.42,0.846
+Engine + perfect budget,single,0.01,negative,2621.7,1.0
+Engine + perfect budget,single,0.01,none,2544.48,0.996
+Engine + perfect budget,single,0.01,positive,452.48,0.85
+Engine + perfect budget,single,0.1,negative,1756.68,0.972
+Engine + perfect budget,single,0.1,none,493.6,0.968
+Engine + perfect budget,single,0.1,positive,446.62,0.784
+Engine + perfect budget,single,0.5,negative,615.96,0.978
+Engine + perfect budget,single,0.5,none,452.18,0.898
+Engine + perfect budget,single,0.5,positive,446.66,0.786
+Engine + perfect routing,conjunction,0.01,negative,1293.84,1.0
+Engine + perfect routing,conjunction,0.01,none,1270.86,1.0
+Engine + perfect routing,conjunction,0.01,positive,452.42,0.846
+Engine + perfect routing,single,0.01,negative,1284.4,1.0
+Engine + perfect routing,single,0.01,none,1288.48,1.0
+Engine + perfect routing,single,0.01,positive,452.48,0.85
+Engine + perfect routing,single,0.1,negative,1756.68,0.972
+Engine + perfect routing,single,0.1,none,493.6,0.968
+Engine + perfect routing,single,0.1,positive,446.62,0.784
+Engine + perfect routing,single,0.5,negative,615.96,0.978
+Engine + perfect routing,single,0.5,none,452.18,0.898
+Engine + perfect routing,single,0.5,positive,446.66,0.786
+PostgreSQL (planner),conjunction,0.01,negative,7138.22,0.98
+PostgreSQL (planner),conjunction,0.01,none,1740.76,0.98
+PostgreSQL (planner),conjunction,0.01,positive,453.42,0.846
+PostgreSQL (planner),single,0.01,negative,1284.4,1.0
+PostgreSQL (planner),single,0.01,none,1297.04,1.0
+PostgreSQL (planner),single,0.01,positive,1241.74,1.0
+PostgreSQL (planner),single,0.1,negative,1757.68,0.972
+PostgreSQL (planner),single,0.1,none,494.6,0.968
+PostgreSQL (planner),single,0.1,positive,447.62,0.784
+PostgreSQL (planner),single,0.5,negative,616.96,0.978
+PostgreSQL (planner),single,0.5,none,453.18,0.898
+PostgreSQL (planner),single,0.5,positive,447.66,0.786
